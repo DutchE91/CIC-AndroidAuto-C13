@@ -1,0 +1,99 @@
+diff --git a/src/c64avc.h b/src/c64avc.h
+index b5b3919..88cb173 100644
+--- a/src/c64avc.h
++++ b/src/c64avc.h
+@@ -33,6 +33,14 @@ extern "C" {
+ #define C64AVC_MAX_HEIGHT       576u
+ #define C64AVC_MAX_MB_W         (C64AVC_MAX_WIDTH / 16u)   /* 80 */
+ #define C64AVC_MAX_MB_H         (C64AVC_MAX_HEIGHT / 16u)  /* 36 */
++/* Tall streams (more MB rows than C64AVC_MAX_MB_H, up to C64AVC_TALL_MAX_MB_H, e.g. Android Auto's 1280x720
++ * with its UI in the top 1280x480): only the top C64AVC_TALL_MB_H MB rows are decoded and output; slices
++ * below them are skipped. The rest of the picture is never shown (the phone draws only margin there). */
++#define C64AVC_TALL_MB_H        30u     /* 480 lines shown */
++#define C64AVC_TALL_EXTRA_MB_H  2u      /* decoded below them (deblocking and motion compensation near the cut
++                                         * see the real picture there), cropped from the output */
++#define C64AVC_TALL_MAX_MB_H    68u     /* up to 1088 coded lines */
++#define C64AVC_SLICE_SKIPPED    1       /* c64avc_parse_slice_header(): a slice wholly below the decoded rows */
+ #define C64AVC_MAX_REFS         4u
+ #define C64AVC_MAX_DPB          (C64AVC_MAX_REFS + 1u)     /* 5 */
+ #define C64AVC_PAD_Y            32u
+diff --git a/src/c64avc_bitstream.c b/src/c64avc_bitstream.c
+index 37ee551..97060e3 100644
+--- a/src/c64avc_bitstream.c
++++ b/src/c64avc_bitstream.c
+@@ -529,10 +529,17 @@ int c64avc_parse_sps(c64avc_dec_t *dec, const uint8_t *rbsp, uint32_t rbsp_len)
+     mb_h = bs_read_ue(&bs) + 1u;
+     if (bs.err)
+         return C64AVC_ERR_BITSTREAM;
+-    if (mb_w == 0u || mb_h == 0u || mb_w > C64AVC_MAX_MB_W || mb_h > C64AVC_MAX_MB_H)
++    if (mb_w == 0u || mb_h == 0u || mb_w > C64AVC_MAX_MB_W || mb_h > C64AVC_TALL_MAX_MB_H)
+         return C64AVC_ERR_UNSUPPORTED;
+     tmp.mb_w = (uint16_t)mb_w;
+     tmp.mb_h = (uint16_t)mb_h;
++    if (mb_h > C64AVC_MAX_MB_H) {
++        /* tall stream: decode the top C64AVC_TALL_MB_H rows only (c64avc.h) */
++        tmp.tall_mb_h = (uint16_t)mb_h;
++        tmp.mb_h = (uint16_t)(C64AVC_TALL_MB_H + C64AVC_TALL_EXTRA_MB_H);
++        if (tmp.mb_h > mb_h)
++            tmp.mb_h = (uint16_t)mb_h;
++    }
+ 
+     tmp.frame_mbs_only = (uint8_t)bs_read1(&bs);
+     if (bs.err)
+@@ -565,6 +572,17 @@ int c64avc_parse_sps(c64avc_dec_t *dec, const uint8_t *rbsp, uint32_t rbsp_len)
+         tmp.crop_right  = (uint16_t)cr;
+         tmp.crop_top    = (uint16_t)ct;
+         tmp.crop_bottom = (uint16_t)cb;
++        if (tmp.tall_mb_h) {
++            /* only the top rows are kept: a bottom crop lies in the cut part; a top crop is not supported */
++            if (ct)
++                return C64AVC_ERR_UNSUPPORTED;
++            tmp.crop_bottom = 0u;
++        }
++    }
++    if (tmp.tall_mb_h) {
++        /* output the top C64AVC_TALL_MB_H rows: the extra decoded rows are cropped */
++        tmp.frame_cropping = 1u;
++        tmp.crop_bottom = (uint16_t)((tmp.mb_h - C64AVC_TALL_MB_H) * 16u);
+     }
+ 
+     if (bs_read1(&bs)) { /* vui_parameters_present_flag */
+@@ -758,8 +776,11 @@ int c64avc_parse_slice_header(c64avc_dec_t *dec, const uint8_t *rbsp, uint32_t r
+         return C64AVC_ERR_NO_SPS;
+     sps = &dec->sps[pps->sps_id];
+ 
+-    if (first_mb >= (uint32_t)sps->mb_w * (uint32_t)sps->mb_h)
++    if (first_mb >= (uint32_t)sps->mb_w * (uint32_t)sps->mb_h) {
++        if (sps->tall_mb_h && first_mb < (uint32_t)sps->mb_w * (uint32_t)sps->tall_mb_h)
++            return C64AVC_SLICE_SKIPPED;
+         return C64AVC_ERR_BITSTREAM;
++    }
+     sh->first_mb_in_slice = (uint16_t)first_mb;
+     sh->pps_id            = (uint8_t)pps_id;
+ 
+diff --git a/src/c64avc_dec.c b/src/c64avc_dec.c
+index a84e1e3..913c024 100644
+--- a/src/c64avc_dec.c
++++ b/src/c64avc_dec.c
+@@ -1380,6 +1380,9 @@ int c64avc_decode_nal(c64avc_dec_t *dec, const uint8_t *nal, uint32_t nal_len,
+             dec->errors++;
+             return rc;
+         }
++        if (rc == C64AVC_SLICE_SKIPPED) {
++            return C64AVC_OK;     /* below the decoded rows of a tall stream */
++        }
+ 
+         if (sh.pps_id >= C64AVC_MAX_PPS || !dec->pps[sh.pps_id].valid) {
+             dec->errors++;
+diff --git a/src/c64avc_internal.h b/src/c64avc_internal.h
+index 0b0e842..cc3a674 100644
+--- a/src/c64avc_internal.h
++++ b/src/c64avc_internal.h
+@@ -71,6 +71,7 @@ typedef struct c64avc_sps {
+     uint8_t  video_format;
+     uint8_t  full_range;
+     uint8_t  matrix_coeffs;
++    uint16_t tall_mb_h;         /* coded MB rows of a tall stream (mb_h is then C64AVC_TALL_MB_H), else 0 */
+ } c64avc_sps_t;
+ 
+ typedef struct c64avc_pps {

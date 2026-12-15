@@ -1,0 +1,94 @@
+diff --git a/src/c64avc_cabac.c b/src/c64avc_cabac.c
+index 2d6df5c..ab03907 100644
+--- a/src/c64avc_cabac.c
++++ b/src/c64avc_cabac.c
+@@ -96,6 +96,12 @@ static const uint8_t ident4[4] = { 0, 1, 2, 3 };
+ #else
+ #define HOT_STATIC C64_HOT static
+ #endif
++/* CAVLC shares helpers with CABAC; on the DSP force them inline so .c64avc_hot keeps its size */
++#if defined(_TMS320C6X)
++#define HOT_INLINE HOT_STATIC __inline __attribute__((always_inline))
++#else
++#define HOT_INLINE HOT_STATIC
++#endif
+ 
+ /* ======================================================================================= */
+ /*                                  Arithmetic decoding engine                             */
+@@ -429,7 +435,7 @@ C64_HOT int c64avc_cabac_decode_terminate(c64avc_cabac_t *c)
+ 
+ /* mb_type suffix for intra types (Table 9-36), I slice (ctxIdxOffset 3) or P-slice suffix (17).
+  * Returns 0 = I_NxN, 1..24 = I_16x16_<pred>_<cbpC>_<cbpL>, 25 = I_PCM. */
+-HOT_STATIC int dec_mb_type_intra(c64avc_cabac_t *c, int intra_slice, int inc0)
++HOT_INLINE int dec_mb_type_intra(c64avc_cabac_t *c, int intra_slice, int inc0)
+ {
+     /* ctxIdx of bins 2..6 (bin 1 is the terminate), and the weight of each bin in mb_type 1..24; bin 3 is only
+      * present when bin 2 (cbp chroma != 0) is 1 */
+@@ -1000,7 +1006,7 @@ HOT_STATIC uint8_t chroma_qp_of(int qp_y, int offset)
+     return c64avc_chroma_qp[q];
+ }
+ 
+-HOT_STATIC void set_mb_qp(c64avc_mb_t *mb, const c64avc_pps_t *pps, int qp_y)
++HOT_INLINE void set_mb_qp(c64avc_mb_t *mb, const c64avc_pps_t *pps, int qp_y)
+ {
+     mb->qp_y = (uint8_t)qp_y;
+     mb->qp_cb = chroma_qp_of(qp_y, pps->chroma_qp_index_offset);
+@@ -1009,7 +1015,7 @@ HOT_STATIC void set_mb_qp(c64avc_mb_t *mb, const c64avc_pps_t *pps, int qp_y)
+ 
+ /* QP_Y,PRED for the MBs that follow, with its two chroma QPs: they change only with a non-zero mb_qp_delta, so
+  * an MB copies three bytes instead of clamping and looking up twice */
+-HOT_STATIC void set_cur_qp(c64avc_dec_t *dec, const c64avc_pps_t *pps, int qp_y)
++HOT_INLINE void set_cur_qp(c64avc_dec_t *dec, const c64avc_pps_t *pps, int qp_y)
+ {
+     dec->cur_qp_y = (int8_t)qp_y;
+     dec->cur_qp_cb = chroma_qp_of(qp_y, pps->chroma_qp_index_offset);
+@@ -1103,7 +1109,7 @@ static void put_rep(void *p, uint32_t w, int n)
+ #endif
+ 
+ /* Fill a w4 x h4 rectangle of 4x4s starting at raster r0 with ref / DPB slot */
+-HOT_STATIC void fill_ref(c64avc_mb_t *mb, int r0, int w4, int h4, int ref, int slot)
++HOT_INLINE void fill_ref(c64avc_mb_t *mb, int r0, int w4, int h4, int ref, int slot)
+ {
+     const uint32_t rw = (uint32_t)(uint8_t)ref * 0x01010101u, sw = (uint32_t)(uint8_t)slot * 0x01010101u;
+     int8_t *const rp = &mb->ref_l0[r0];
+@@ -1134,7 +1140,7 @@ HOT_STATIC void fill_ref(c64avc_mb_t *mb, int r0, int w4, int h4, int ref, int s
+     }
+ }
+ 
+-HOT_STATIC void fill_mv(c64avc_mb_t *mb, int r0, int w4, int h4, int mvx, int mvy, int amx, int amy)
++HOT_INLINE void fill_mv(c64avc_mb_t *mb, int r0, int w4, int h4, int mvx, int mvy, int amx, int amy)
+ {
+     uint32_t mw, aw;
+     uint8_t *const mp = (uint8_t *)&mb->mv_l0[r0][0];
+@@ -1312,7 +1318,12 @@ static uint32_t mvp_predict(int ra, int rb, int rc, uint32_t ma, uint32_t mb, ui
+ 
+ /* also on the DSP (MV_ASM): the CAVLC parser (c64avc_cavlc.inc) uses the C versions */
+ #if 1
+-HOT_STATIC uint32_t mvp_partition(const mvp_grid_t *g, int mb_type, int r0, int bw4, int ref)
++#if defined(MV_ASM)
++#define CAV_STATIC static
++#else
++#define CAV_STATIC HOT_STATIC
++#endif
++CAV_STATIC uint32_t mvp_partition(const mvp_grid_t *g, int mb_type, int r0, int bw4, int ref)
+ {
+     const int bx = r0 & 3, by = r0 >> 2;
+     const int ia = MVP_CELL(bx - 1, by), ib = MVP_CELL(bx, by - 1);
+@@ -1345,7 +1356,7 @@ HOT_STATIC uint32_t mvp_partition(const mvp_grid_t *g, int mb_type, int r0, int
+ 
+ /* Fill the partition's cells after its MV is known, making them available to the later partitions. A grid row
+  * is w4 bytes of ref and w4 words of mv; rows are unrolled and predicated on h4 as in fill_mv(). */
+-HOT_STATIC void mvp_fill(mvp_grid_t *g, int r0, int w4, int h4, int ref, uint32_t mv)
++CAV_STATIC void mvp_fill(mvp_grid_t *g, int r0, int w4, int h4, int ref, uint32_t mv)
+ {
+     const int c0 = MVP_CELL(r0 & 3, r0 >> 2);
+     const uint32_t rw = (uint32_t)(uint8_t)ref * 0x01010101u;
+@@ -1380,7 +1391,7 @@ HOT_STATIC void mvp_fill(mvp_grid_t *g, int r0, int w4, int h4, int ref, uint32_
+ #endif
+ 
+ /* 8.4.1.1: P_Skip mvL0 (refIdxL0 0, 16x16); na / nb as in c64avc_parse_mb_cabac() */
+-HOT_STATIC uint32_t mvp_pskip(const c64avc_dec_t *dec, uint32_t mb_x,
++HOT_INLINE uint32_t mvp_pskip(const c64avc_dec_t *dec, uint32_t mb_x,
+                               const c64avc_mb_nb_t *na, const c64avc_mb_nb_t *nb)
+ {
+     const uint16_t sid = dec->cur_slice_id;

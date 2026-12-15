@@ -1,0 +1,863 @@
+diff --git a/a/src/common/aap_paths.h b/b/src/common/aap_paths.h
+index 7963662..c2d3d6b 100644
+--- a/a/src/common/aap_paths.h
++++ b/b/src/common/aap_paths.h
+@@ -4,7 +4,13 @@
+  * the plugin's buttons (zoom.on / wide.on, later aaaudio.on). */
+ #ifndef AAP_PATHS_H
+ #define AAP_PATHS_H
+-#define AAP_VERSION   "1.1.2"
++#define AAP_VERSION   "1.1.2C13"
++/* CarPlay-style test build (C13): picture through libcicplay's RGB route on Carmine L1
++ * (CarPlay's DSP image, cicaalive and libcicplay from /mnt/hbdebug/cpl, installed by
++ * cic_cpl) instead of the IBA/DVD video route + VP1 capture. 0 = original behaviour. */
++#define AAP_CPL_STYLE 1
++#define AAP_CPL_DIR   "/mnt/hbdebug/cpl"
++#define AAP_CPL_LIB   AAP_CPL_DIR "/libcicplay.so"
+ #define AAP_DIR       "/mnt/hbdebug/aap"            /* HDD: binaries + certificate (installer) */
+ #define AAP_LOGS_ON   AAP_DIR "/logs.on"            /* exists = logging enabled */
+ #define AAP_LOGDIR    AAP_DIR "/logs"               /* log files (only when enabled) */
+@@ -19,9 +25,18 @@
+ #define AAP_AUTO_ON   AAP_DIR "/autoconnect.on"     /* exists = autoconnect (menu button; default off) */
+ #define AAP_AAUDIO_ON AAP_DIR "/aaaudio.on"         /* exists = AA audio over USB; missing = BT audio */
+ #define AAP_LIB       AAP_DIR "/libcicaa.so"
++#if AAP_CPL_STYLE
++#define AAP_LIVE      AAP_CPL_DIR "/cicaalive"
++#else
+ #define AAP_LIVE      AAP_DIR "/cicaalive"
++#endif
++#if AAP_CPL_STYLE
++#define AAP_DSPLOAD   AAP_CPL_DIR "/dspload"
++#define AAP_DSP_IMG   AAP_CPL_DIR "/dvd_dm642_cpl.bin"  /* CarPlay's image (RGB route + h264blob) */
++#else
+ #define AAP_DSPLOAD   AAP_DIR "/dspload"
+ #define AAP_DSP_IMG   AAP_DIR "/dvd_dm642_aa.bin"   /* DSP image patched at install from the car's own copy */
++#endif
+ #define AAP_DSP_ORIG  "/mnt/EFS_RO/DSP/DM642/dvd_dm642.bin"
+ #define AAP_STOP      "/dev/shmem/aap.stop"         /* RAM: asks cicaalive to stop */
+ #define AAP_SEED      "/dev/shmem/aap.seed"         /* RAM: entropy chaining (CIC has no /dev/random) */
+@@ -37,11 +52,30 @@
+  * car (sharp, no letterbox); 640x320/640x400 variants were less sharp.
+  * The source rectangle is scaled 4:3 horizontally to 960x480 so the picture is not
+  * distorted on the 1280x480 (wide pixel) CIC display. */
++#if AAP_CPL_STYLE
++/* L1 shows the decoded picture 1:1 on the 1280x480 display (no DVD scaler). An 800x480 stream filled only
++ * the left 800 columns, so the phone is asked for 1280x720 with its UI in the top 1280x480 (height margin
++ * 240, ui_config bottom 240): the DSP decoder (c64avc with the tall-stream cut) decodes and shows only
++ * those rows. video.txt / full_video.txt margins (made for the 800x480 routes) are ignored here; their dpi
++ * still applies. */
++#define AAP_CODEC_RES 2               /* VideoCodecResolutionType: 1 = 800x480, 2 = 1280x720 */
++#define AAP_STREAM_W  1280
++#define AAP_STREAM_H  720
++#define AAP_MARGIN_W  0
++#define AAP_MARGIN_H  240
++#define AAP_DPI       140
++#define AAP_UI_MARGIN_BOTTOM 240
++#define AAP_UI_MARGIN_RIGHT  0
++#else
++#define AAP_CODEC_RES 1
++#define AAP_STREAM_W  800
++#define AAP_STREAM_H  480
+ #define AAP_MARGIN_W  80
+ #define AAP_MARGIN_H  120
+ #define AAP_DPI       140
+ #define AAP_UI_MARGIN_BOTTOM 120
+ #define AAP_UI_MARGIN_RIGHT  80
++#endif
+ /* sx sy sw sh (crop in the 800x480 stream), dx dy dw dh (on the 1280x480 display).
+  * x = 256 leaves the CIC's left arc/menu column visible and centres the picture. */
+ #define AAP_GEOM_NORMAL     {0, 0, 720, 360, 256, 0,  960, 480}   /* CIC menu/arcs visible on the left */
+diff --git a/a/src/libcicaa/aa_core.c b/b/src/libcicaa/aa_core.c
+index 19cab4e..352108e 100644
+--- a/a/src/libcicaa/aa_core.c
++++ b/b/src/libcicaa/aa_core.c
+@@ -289,6 +289,10 @@ static int video_cfg(unsigned *mw, unsigned *mh, unsigned *dpi)
+         ++k;
+     }
+     if (k >= 3 && v[2] >= 60 && v[2] <= 400) *dpi = v[2];
++#if AAP_CPL_STYLE
++    g_video_topleft = 1;     /* the 1280x720 layout's margins are fixed (aap_paths.h); only the dpi is taken */
++    return 0;
++#endif
+     if (k >= 2 && v[0] <= 600 && v[1] <= 320) { *mw = v[0]; *mh = v[1]; return 1; }
+     return 0;
+ }
+@@ -332,7 +336,7 @@ static int send_sd_response(aa_t *a)
+     vfile = video_cfg(&mw, &mh, &dpi);
+     memset(&ch, 0, sizeof ch); memset(&sub, 0, sizeof sub); memset(&cfg, 0, sizeof cfg);
+     /* v19: field 2 frame_rate 2 = 30 fps (1 = 60 fps, what v13-v18 requested). */
+-    pb_u(&cfg, 1, 1); pb_u(&cfg, 2, 2); pb_u(&cfg, 3, mw); pb_u(&cfg, 4, mh); pb_u(&cfg, 5, dpi);
++    pb_u(&cfg, 1, AAP_CODEC_RES); pb_u(&cfg, 2, 2); pb_u(&cfg, 3, mw); pb_u(&cfg, 4, mh); pb_u(&cfg, 5, dpi);
+     /* VideoConfiguration field 11 ui_config { 1 margins { 2 bottom, 4 right } }: AA puts
+        its UI area in the top-left corner instead of centring it. */
+     if (!vfile || g_video_topleft) {
+@@ -366,7 +370,7 @@ static int send_sd_response(aa_t *a)
+         a->lg("AA SERVICE_DISCOVERY_RESPONSE send failed");return -1;
+     }
+     a->lg("AA tx SERVICE_DISCOVERY_RESPONSE %u bytes (input/sensor/video + %s%sspeech/system + mic descriptor; capture unavailable)", (unsigned)sd.n, g_usb_media ? (g_aac ? "AAC-LC media(v56)/" : "PCM media/") : "", "PCM ");
+-    a->lg("AA video margins %u x %u (UI %u x %u), dpi %u, driver %s, %s", mw, mh, 800 - mw, 480 - mh, dpi, rhd ? "right" : "left", vfile ? (g_video_topleft ? "video.txt (top-left)" : "video.txt (centred)") : "built-in (top-left)");
++    a->lg("AA video margins %u x %u (UI %u x %u), dpi %u, driver %s, %s", mw, mh, AAP_STREAM_W - mw, AAP_STREAM_H - mh, dpi, rhd ? "right" : "left", vfile ? (g_video_topleft ? "video.txt (top-left)" : "video.txt (centred)") : "built-in (top-left)");
+     a->lg("V17 BT1 media %s", g_usb_media ? "over USB ch4 -> DSP (default v54)" : "NOT announced (BT Audio mode): phone uses Bluetooth A2DP");
+     return 0;
+ }
+@@ -588,7 +592,7 @@ static int dispatch(aa_t *a, int *stage, char *summary, size_t sn)
+             hexline(a, "AA video start", b, n);
+             /* field 1 = session id */
+             if (n >= 2 && b[0] == 0x08) a->vsession = b[1] & 0x7f;
+-            if (av_open(a->lg, 800, 480)) { snprintf(summary,sn,"V13 adapter not available"); return 1; }
++            if (av_open(a->lg, AAP_STREAM_W, AAP_STREAM_H)) { snprintf(summary,sn,"V13 adapter not available"); return 1; }
+             if (*stage < 6) *stage = 6;
+             snprintf(summary, sn, "VIDEO START session %d", a->vsession);
+             return 0;
+@@ -750,6 +754,7 @@ out:
+     mic_session_end();
+     audio_close();
+     av_close();
++    av_native_release();
+     if (a->vfd >= 0) close(a->vfd);
+     if (a->cfd >= 0) close(a->cfd);
+     lg("AA stage=%d summary=%s video_frames=%lu video_bytes=%lu cap_bytes=%lu", stage, summary, a->vframes, a->vbytes, a->cbytes);
+diff --git a/a/src/libcicaa/aa_video.h b/b/src/libcicaa/aa_video.h
+index c712290..307cbe3 100644
+--- a/a/src/libcicaa/aa_video.h
++++ b/b/src/libcicaa/aa_video.h
+@@ -14,5 +14,6 @@ int av_failed(void);
+ void av_fail(const char *reason);
+ int av_native_start(aa_log_fn log,unsigned width,unsigned height);
+ int av_native_stop(void);
++void av_native_release(void);
+ int av_native_want_idr(void);
+ #endif
+diff --git a/b/src/libcicaa/aa_video_cpl.c b/b/src/libcicaa/aa_video_cpl.c
+new file mode 100644
+index 0000000..9ff1f80
+--- /dev/null
++++ b/b/src/libcicaa/aa_video_cpl.c
+@@ -0,0 +1,179 @@
++/* CarPlay-style video backend (AAP_CPL_STYLE, test build 1.1.2-cpl1).
++ *
++ * Replaces aa_video_native.c. The phone's H.264 (avcC + length4 access units from the
++ * V13 adapter queue) goes to CarPlay's libcicplay.so (installed by cic_cpl in
++ * /mnt/hbdebug/cpl). libcicplay writes the /cicaa_live ring for CarPlay's cicaalive,
++ * puts the RGB-route session id (SEI) into the stream and offers the DSP clock block,
++ * so CarPlay's DSP image decodes into the Carmine L1 surfaces instead of the PAL output
++ * that the IBA/DVD route captures through VP1 (the capture HmiMain switches off on C13).
++ * The plugin starts the RGB route and takes L1 (cicplay_rgb_start / cicplay_l1_take).
++ *
++ * libcicplay API (reverse engineered from cic_cpl 2026.12.11, no headers published):
++ *   int   cpr_prepare(void)              0 = mailbox + BAR2 of the CPL DSP image found
++ *   void  cpr_set_stream_on(int)
++ *   void* video_open(void)               ring + key-frame poller + session/SEI
++ *   int   video_configure(void*, int 0, const void* avcC, unsigned len)
++ *   int   video_frame_length4(void*, const void* au, unsigned len)
++ *   void  video_close(void*)
++ *   void  video_dsp_set_key_frame_request(void (*)(void*), void*)
++ *   void (*cp_log_sink)(const char*)     data symbol: log lines (stderr when 0)
++ * Producer never blocks HmiMain: libcicplay drops when the reader is slow. */
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++#include <pthread.h>
++#include <dlfcn.h>
++#include <time.h>
++#include "aa_video.h"
++#include "aap_paths.h"
++
++typedef int   (*fn_v_i)(void);
++typedef void  (*fn_i_v)(int);
++typedef void* (*fn_open)(void);
++typedef int   (*fn_cfg)(void*, int, const void*, unsigned);
++typedef int   (*fn_frame)(void*, const void*, unsigned);
++typedef void  (*fn_close)(void*);
++typedef void  (*fn_kfcb)(void*);
++typedef void  (*fn_setkf)(fn_kfcb, void*);
++typedef void  (*fn_sink)(const char*);
++
++static struct {
++    void *lib;
++    fn_v_i prepare; fn_i_v stream_on; fn_open open; fn_cfg configure; fn_frame frame;
++    fn_close close; fn_setkf set_kf; fn_sink *log_sink;
++    pthread_t thread; int live; aa_log_fn log; void *h;
++    volatile int want_idr, configured, need_idr;
++    unsigned long frames, dropped_wait_idr, refused;
++    unsigned long long last_idr_ms; unsigned long idr_granted, restarts;
++} c;
++#define IDR_GAP_MS 3000ULL   /* AA has no cheap key-frame request: a focus toggle restarts the stream */
++static unsigned long long now_ms(void)
++{
++    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
++    return (unsigned long long)t.tv_sec * 1000ULL + (unsigned long long)(t.tv_nsec / 1000000);
++}
++
++static void sink(const char *line) { if (c.log) c.log("cpl: %s", line); }
++static void key_frame_wanted(void *u) { (void)u; c.want_idr = 1; }
++
++static int frame_is_idr(const unsigned char *d, size_t len)
++{
++    size_t o = 0;
++    while (o + 4 < len) {
++        uint32_t l = ((uint32_t)d[o] << 24) | ((uint32_t)d[o+1] << 16) | ((uint32_t)d[o+2] << 8) | d[o+3];
++        if (o + 4 + l > len || !l) break;
++        if ((d[o+4] & 31) == 5) return 1;
++        o += 4 + l;
++    }
++    return 0;
++}
++
++static int lib_load(aa_log_fn log)
++{
++    if (c.lib) return 0;
++    c.lib = dlopen(AAP_CPL_LIB, RTLD_NOW | RTLD_GLOBAL);
++    if (!c.lib) { log("CPL video: %s not loadable (cic_cpl installed?)", AAP_CPL_LIB); return -1; }
++    c.prepare   = (fn_v_i)dlsym(c.lib, "cpr_prepare");
++    c.stream_on = (fn_i_v)dlsym(c.lib, "cpr_set_stream_on");
++    c.open      = (fn_open)dlsym(c.lib, "video_open");
++    c.configure = (fn_cfg)dlsym(c.lib, "video_configure");
++    c.frame     = (fn_frame)dlsym(c.lib, "video_frame_length4");
++    c.close     = (fn_close)dlsym(c.lib, "video_close");
++    c.set_kf    = (fn_setkf)dlsym(c.lib, "video_dsp_set_key_frame_request");
++    c.log_sink  = (fn_sink*)dlsym(c.lib, "cp_log_sink");
++    if (!(c.prepare && c.stream_on && c.open && c.configure && c.frame && c.close && c.set_kf)) {
++        log("CPL video: libcicplay.so lacks the video exports (other version?)");
++        c.lib = 0; return -1;
++    }
++    return 0;
++}
++
++static void *worker(void *u)
++{
++    av_packet p; (void)u;
++    while (av_take(&p, 1)) {
++        if (p.kind == AV_CONFIG) {
++            int rc = c.configure(c.h, 0, p.data, (unsigned)p.size);
++            c.log("CPL video: avcC %u bytes -> video_configure rc=%d", (unsigned)p.size, rc);
++            if (rc == 0) c.configured = 1;
++            c.need_idr = 1;
++        } else if (p.kind == AV_FRAME) {
++            c.frames++;
++            if (c.need_idr && !frame_is_idr(p.data, p.size)) { c.dropped_wait_idr++; c.want_idr = 1; }
++            else {
++                c.need_idr = 0;
++                if (c.frame(c.h, p.data, (unsigned)p.size) < 0 && (++c.refused % 100) == 1)
++                    c.log("CPL video: frame refused (%lu so far)", c.refused);
++            }
++        }
++        av_packet_free(&p);
++    }
++    return 0;
++}
++
++int av_native_start(aa_log_fn log, unsigned w, unsigned h)
++{
++    int rc;
++    if (c.live) return -1;
++    c.log = log;
++    if (c.h) {   /* phone restarted its stream: same libcicplay handle = same RGB/DSP session */
++        c.need_idr = 1; c.want_idr = 0; c.restarts++;   /* the restart brings an IDR */
++        if (pthread_create(&c.thread, 0, worker, 0)) return -1;
++        c.live = 1;
++        log("CPL video: phone stream restart %lu, libcicplay session kept, stream %ux%u", c.restarts, w, h);
++        return 0;
++    }
++    if (lib_load(log)) return -1;
++    if (c.log_sink && !*c.log_sink) *c.log_sink = sink;
++    rc = c.prepare();
++    if (rc != 0) { log("CPL video: cpr_prepare %d: CarPlay DSP image not linked (dspload)?", rc); return -1; }
++    c.stream_on(1);
++    c.want_idr = 0; c.configured = 0; c.need_idr = 1;
++    c.frames = c.dropped_wait_idr = c.refused = 0;
++    c.last_idr_ms = 0; c.idr_granted = c.restarts = 0;
++    c.set_kf(key_frame_wanted, 0);
++    c.h = c.open();
++    if (!c.h) { log("CPL video: video_open failed"); c.set_kf(0, 0); c.stream_on(0); return -1; }
++    if (pthread_create(&c.thread, 0, worker, 0)) {
++        c.close(c.h); c.h = 0; c.set_kf(0, 0); c.stream_on(0); return -1;
++    }
++    c.live = 1;
++    log("CPL video: libcicplay route ready, stream %ux%u", w, h);
++    return 0;
++}
++
++int av_native_stop(void)
++{
++    if (!c.live) return 0;
++    if (pthread_join(c.thread, 0)) return -1;   /* av_close() already woke av_take */
++    c.live = 0;   /* handle kept: the phone may restart its stream (av_native_release ends it) */
++    c.log("CPL video: phone stream stopped (%lu frames so far), libcicplay session kept", c.frames);
++    return 0;
++}
++
++/* end of the AA session: close the libcicplay handle (RGB/DSP stream session) */
++void av_native_release(void)
++{
++    if (c.live || !c.h) return;
++    c.configured = 0;
++    c.set_kf(0, 0);
++    c.close(c.h); c.h = 0;
++    c.stream_on(0);
++    c.log("CPL video: stopped (%lu frames, %lu skipped before IDR, %lu refused, %lu phone restarts, %lu key-frame toggles)",
++          c.frames, c.dropped_wait_idr, c.refused, c.restarts, c.idr_granted);
++    if (c.log_sink && *c.log_sink == sink) *c.log_sink = 0;
++}
++
++/* aa_core asks: should we poke the phone for a new IDR (cicaalive or the DSP asked)? */
++int av_native_want_idr(void)
++{
++    unsigned long long n;
++    if (!c.want_idr) return 0;
++    n = now_ms();
++    if (c.last_idr_ms && n - c.last_idr_ms < IDR_GAP_MS) return 0;   /* stays pending */
++    c.want_idr = 0; c.last_idr_ms = n; c.idr_granted++;
++    return 1;
++}
++
++/* Plugin (dlsym): 1 once the phone's codec configuration reached libcicplay. */
++int cicaa_video_ready(void) { return c.h && c.configured; }   /* stable across phone stream restarts */
+diff --git a/a/src/plugin/AAPlugin.cpp b/b/src/plugin/AAPlugin.cpp
+index 81d4c9e..cfd2fec 100644
+--- a/a/src/plugin/AAPlugin.cpp
++++ b/b/src/plugin/AAPlugin.cpp
+@@ -56,6 +56,7 @@ public:
+     void updateModel(unsigned, int);
+     PluginApp(IDispatcher&, BasicString<char>, const Bundle& dependencies, const Bundle& parameters);
+     void addHandler(unsigned, const Delegate<bool, const Parcel&, void, void, void>&);
++    void addHandler(unsigned, unsigned, const Delegate<bool, const Parcel&, void, void, void>&);
+     void addHandlerWithMap(unsigned, const Delegate<bool, const Map<unsigned, Variant>&, void, void, void>&);
+     void addHandlerWithMap(unsigned, unsigned, const Delegate<bool, const Map<unsigned, Variant>&, void, void, void>&);
+     void updateModel(unsigned, const char*);
+@@ -184,7 +185,9 @@ struct UiGuard {
+  * es/de/fr/it/nl/pt still show) and '?' for anything else. */
+ typedef void (*U16Ctor)(void*, const unsigned short*);
+ typedef void (*U16Dtor)(void*);
+-static struct { U16Ctor ctor; U16Dtor dtor; } g_u16;   /* .bss: 0 until u16_init() */
++typedef void (*U16Model)(bmw::PluginApp*, unsigned, const void*);   /* updateModel(unsigned, const BasicString<ushort>&) */
++static struct { U16Ctor ctor; U16Dtor dtor; U16Model um; } g_u16;   /* .bss: 0 until u16_init() */
++static int g_fw2010 = 0;   /* 1 = HmiMain without addHandlerWithMap (C13): parcel handlers + TUI key hook */
+ static unsigned utf8_next(const unsigned char** pp) {
+     const unsigned char* p = *pp; unsigned c = *p++;
+     if (c >= 0xc0u && c < 0xe0u && (p[0] & 0xc0u) == 0x80u) { c = ((c & 0x1fu) << 6) | (p[0] & 0x3fu); p += 1; }
+@@ -198,18 +201,19 @@ static void u16_init() {
+     if (self) {
+         g_u16.ctor = (U16Ctor)dlsym(self, "_ZN3bmw11BasicStringItEC1EPKt");
+         g_u16.dtor = (U16Dtor)dlsym(self, "_ZN3bmw11BasicStringItED1Ev");
++        g_u16.um = (U16Model)dlsym(self, "_ZN3bmw9PluginApp11updateModelEjRKNS_11BasicStringItEE");
+     }
+ }
+ static void ui(bmw::PluginApp* a, unsigned m, const char* v) {
+     v = tr(v);
+     const unsigned char* p = reinterpret_cast<const unsigned char*>(v ? v : "");
+-    if (g_u16.ctor && g_u16.dtor) {
++    if (g_u16.ctor && g_u16.dtor && g_u16.um) {
+         unsigned short w[200]; unsigned n = 0;
+         while (*p && n + 1 < sizeof w / sizeof w[0]) w[n++] = (unsigned short)utf8_next(&p);
+         w[n] = 0;
+         unsigned ws[4] = {0, 0, 0, 0};          /* bmw::BasicString<unsigned short> (one pointer) */
+         g_u16.ctor(ws, w);
+-        { UiGuard g; a->updateModel(m, *reinterpret_cast<const bmw::BasicString<unsigned short>*>(ws)); }
++        { UiGuard g; g_u16.um(a, m, ws); }
+         g_u16.dtor(ws);
+         return;
+     }
+@@ -247,6 +251,7 @@ static fn_vint g_aa_mic_hold = 0;          /* libcicaa: hold the car microphone
+ static fn_int g_aa_speech_want = 0;        /* libcicaa: 1 = audio connection 0x31 needed */
+ static volatile int g_user_off = 0;        /* Disconnect pressed: no autoconnect until Connect */
+ static fn_void g_aa_project = 0;
++static fn_int g_aa_vready = 0;           /* CPL build: libcicaa cicaa_video_ready() */
+ static volatile int g_aa_polling = 0;
+ static volatile int g_live_disp = 0;      /* AA video on screen */
+ static volatile int g_live_user = 0;      /* user wants AA on screen */
+@@ -290,6 +295,7 @@ static void aa_forward_key(const unsigned* v, unsigned valid) {
+ }
+ typedef bmw::Map<unsigned, bmw::Variant> KeyMap;
+ typedef bmw::Delegate<bool, const KeyMap&, void, void, void> KeyHandler;
++static void key_dispatch(int focus, const unsigned* values, unsigned valid);
+ static void key_sample(int focus, const KeyMap* map) {
+     unsigned values[16], valid = 0;
+     for (unsigned i = 0; i < 16; ++i) values[i] = 0;
+@@ -309,6 +315,9 @@ static void key_sample(int focus, const KeyMap* map) {
+             }
+         }
+     }
++    key_dispatch(focus, values, valid);
++}
++static void key_dispatch(int focus, const unsigned* values, unsigned valid) {
+     if (!focus) {
+         /* First key on the (empty) AA page after a focus loss: bring the picture back
+            instead of sending the key to the phone (fallback for the focus path below). */
+@@ -388,6 +397,8 @@ static const char* const kIbaNames[] = {"check", "request audio C4", "select fil
+ /* HmiMain LayerToolkit helper (enable layer 26), as the factory USB player uses it. */
+ static const unsigned long kLayerHelper = 0x08add9d4UL;
+ static void* iba_off(void* p, unsigned n) { return (char*)p + n; }
++/* ProcUnit -> executor: +0x3b8 on the C13 HmiMain (B1009-500-1019C), +0x3c8 elsewhere (AA 1.1.4e). */
++static unsigned iba_pu_exec_off() { return g_iba_profile && g_iba_profile->xlat == kXlatC13 ? 0x3b8u : 0x3c8u; }
+ static int iba_before(const char* tag) {
+     if (g_logs) { char b[112]; unsigned n = put_str(b, 0, "BEFORE "); n = put_str(b, n, tag); b[n] = 0; alog(b); }
+     if (pthread_self() != g_iba_tid) { g_iba.failed = 1; return 0; }
+@@ -742,6 +753,84 @@ static void menu_restore() {
+     if (f && g_menu_hold_on) { int cids[1] = {256}; f(cids, 1, 0); }
+     g_menu_reasserts = 0; g_menu_last = 0; g_menu_hold_on = 0;
+ }
++#if AAP_CPL_STYLE
++/* ---------------- CarPlay-style picture (test build 1.1.2-cpl1) ----------------
++ * Why: on C13 HmiMain never registers the IBA video route of AA (route table conn=0)
++ * and switches the VP1 capture off ~1 s after the video layer shows ("dev-videoctrl:
++ * VP1: vcap disabled") while the DSP keeps decoding: the picture freezes. CarPlay
++ * (cic_cpl) does not use that path: its DSP image writes RGB straight into the Carmine
++ * L1 surfaces (libcicplay "RGB route"), the plugin takes L1 (capture unbound) and shows
++ * display list {29}. This build does the same with libcicplay's exports, in the order
++ * CPPlugin 2026.12.11 uses them (reverse engineered):
++ *   cicplay_rgb_start() once the stream runs; every tick cicplay_rgb_poll() and
++ *   cicplay_l1_state(); state 1 (ready) -> cicplay_l1_take(); 0 = taken ->
++ *   lmgrShowDisplayables({29},1,0) + cicplay_l1_assert("own show"); re-shown when
++ *   HmiMain showed its own lists (cicplay_l1_hmi_shows changed, "menu hold").
++ *   HmiMain showing cid 28 (camera...) makes libcicplay bind the capture back itself
++ *   (state 3); the plugin takes L1 again when it is ready.
++ *   Stop: cicplay_rgb_stop() (hands L1 back, surfaces freed when the DSP is idle), then
++ *   display list {0x100} so the CIC menu returns. */
++typedef int (*CplInt)(void);
++typedef int (*CplWho)(const char*);
++static CplInt g_cpl_rgb_start = 0, g_cpl_rgb_poll = 0, g_cpl_rgb_stop = 0, g_cpl_l1_state = 0, g_cpl_l1_take = 0, g_cpl_l1_hmi = 0;
++static CplWho g_cpl_l1_assert = 0;
++static int g_cpl_on = 0, g_cpl_last_poll = -9, g_cpl_last_l1 = -9, g_cpl_hmi_seen = -1, g_cpl_holds = 0;
++static int cpl_load() {
++    if (g_cpl_rgb_start) return 1;
++    void* h = dlopen(AAP_CPL_LIB, 2 /* RTLD_NOW; libcicaa already loaded it */);
++    if (!h) { alog("CPL: libcicplay.so not loadable"); return 0; }
++    g_cpl_rgb_poll = (CplInt)dlsym(h, "cicplay_rgb_poll");
++    g_cpl_rgb_stop = (CplInt)dlsym(h, "cicplay_rgb_stop");
++    g_cpl_l1_state = (CplInt)dlsym(h, "cicplay_l1_state");
++    g_cpl_l1_take = (CplInt)dlsym(h, "cicplay_l1_take");
++    g_cpl_l1_hmi = (CplInt)dlsym(h, "cicplay_l1_hmi_shows");          /* optional */
++    g_cpl_l1_assert = (CplWho)dlsym(h, "cicplay_l1_assert");          /* optional */
++    CplInt start = (CplInt)dlsym(h, "cicplay_rgb_start");
++    if (!(start && g_cpl_rgb_poll && g_cpl_rgb_stop && g_cpl_l1_state && g_cpl_l1_take)) { alog("CPL: libcicplay.so lacks the RGB route exports"); return 0; }
++    g_cpl_rgb_start = start; alog("CPL: libcicplay RGB route exports found");
++    return 1;
++}
++static void cpl_show_l1(const char* why) {
++    LmgrShow f = lmgr_show_fn();
++    int rc = -1;
++    if (f) { int cids[1] = {29}; rc = f(cids, 1, 0); }
++    if (f && rc == 0 && g_cpl_l1_assert) g_cpl_l1_assert(why);
++    if (g_cpl_l1_hmi) g_cpl_hmi_seen = g_cpl_l1_hmi();
++    if (!f) alog("CPL: lmgrShowDisplayables not found");
++    else if (why[0] != 'm' || (++g_cpl_holds % 20) == 1) { alog(why); alog_val("CPL: show list {29} rc", rc); }
++}
++static int cpl_show_begin(bmw::PluginApp* app) {
++    if (!cpl_load()) { g_iba.failed = 1; iba_ui(app, "libcicplay.so missing (install CarPlay)"); return 0; }
++    if (!iba_before("CPL rgb_start")) return 0;
++    int rc = g_cpl_rgb_start();
++    alog_val("CPL: rgb_start (0 ok, -1 stream off, -3 failed route)", rc);
++    if (rc != 0) { g_iba.failed = 1; iba_ui(app, "No picture: DSP route not available"); return 0; }
++    g_cpl_on = 1; g_cpl_last_poll = g_cpl_last_l1 = -9; g_cpl_hmi_seen = -1; g_cpl_holds = 0;
++    return 1;
++}
++static void cpl_show_end() {
++    if (!g_cpl_on) return;
++    g_cpl_on = 0;
++    int rc = g_cpl_rgb_stop();
++    alog_val("CPL: rgb_stop (L1 handed back)", rc);
++    LmgrShow f = lmgr_show_fn();
++    if (f) { int cids[1] = {256}; alog_val("CPL: show list {0x100}", f(cids, 1, 0)); }
++}
++static void cpl_tick(bmw::PluginApp* app) {
++    if (!g_cpl_on) return;
++    int p = g_cpl_rgb_poll();
++    if (p != g_cpl_last_poll) { g_cpl_last_poll = p; alog_val("CPL: rgb_poll (-1 failed, 0 idle, 1 wait, 2 showing, 3 stopping)", p); }
++    if (p < 0) { if (!g_iba.stopping && !g_iba.failed) { g_iba.failed = 1; iba_ui(app, "Picture route failed (see cicaa.log)"); } return; }
++    int st = g_cpl_l1_state();
++    if (st != g_cpl_last_l1) { g_cpl_last_l1 = st; alog_val("CPL: l1_state (0 off, 1 ready, 2 taken, 3 blocked by cid 28, 4 paused)", st); }
++    if (st == 1) {
++        int t = g_cpl_l1_take();
++        alog_val("CPL: l1_take (0 taken, 1 later, -1 failed)", t);
++        if (t < 0) { if (!g_iba.stopping) { g_iba.failed = 1; iba_ui(app, "L1 take failed"); } return; }
++        if (t == 0) cpl_show_l1("own show");
++    } else if (st == 2 && g_cpl_l1_hmi && g_cpl_l1_hmi() != g_cpl_hmi_seen) cpl_show_l1("menu hold");
++}
++#endif
+ /* Geometry hold + fade-in (HMI thread, every auto_tick ~250 ms while the layer is on).
+  * Car finding: right after StartVideo the DVD service sets the sink rectangles back to
+  * its own PAL window, sometimes several times during the first second ("full screen for
+@@ -781,12 +870,24 @@ static void iba_do(bmw::PluginApp* app, int stopping) {
+     if (stopping) g_iba.stopping = 1;
+     IbaOp op = g_iba.next();
+     if (g_iba.stopping && (op == IBA_DISCONNECT || op == IBA_RELEASE || op == IBA_DONE) && !iba_restore_sink(app)) return;
++#if AAP_CPL_STYLE
++    /* L1 back and cicaalive ended before the audio release (there is no IBA_STOP step). */
++    if (g_iba.stopping) { cpl_show_end(); if (!live_reap()) return; }
++#endif
+     if (op >= IBA_WAIT) return;
+     if (op == IBA_AUDIO) {
+         if (!file_exists(AAP_LIVE)) { iba_ui(app, "cicaalive missing (reinstall)"); return; }
+         if (!iba_idle_sink()) return;
+         if (!iba_snapshot_rect()) return;
+     }
++#if AAP_CPL_STYLE
++    if (op == IBA_SHOW) {
++        if (!live_prepare(app)) return;                 /* CarPlay's cicaalive feeds the DSP */
++        if (!g_cpl_on && !cpl_show_begin(app)) return;
++        g_iba.issue(op, 0, mono_ms()); g_iba.ack(op, 0, 1);
++        return;                                         /* L1 is taken in cpl_tick() */
++    }
++#endif
+     if (op == IBA_SHOW) {
+         if (*(unsigned long*)iba_a(0x091fda28UL) != 0) { g_iba.failed = 1; iba_ui(app, "Video layer busy with another client"); return; }
+         if (!iba_route_ours(app)) return;
+@@ -867,7 +968,7 @@ static void iba_capture_pu() {
+     if (!iba_profile_select()) return;
+     void* pu = ((IbaCurrentPU)iba_a(0x08d5c528UL))();
+     if (!pu) return;
+-    unsigned long* ex = *(unsigned long**)iba_off(pu, 0x3c8);
++    unsigned long* ex = *(unsigned long**)iba_off(pu, iba_pu_exec_off());
+     if ((unsigned long)ex != iba_a(kExecVptr) || ex[5] != iba_a(kExecLoop)) return;
+     g_iba_pu = pu; g_iba_marshal_ok = 1;
+ }
+@@ -889,7 +990,7 @@ static int iba_queue() {
+     g_iba_run[0] = (unsigned long)g_iba_run_vt;
+     g_iba_pending = 1;
+     typedef int (*Add)(void*, void*, void*, int, void*);
+-    int id = ((Add)iba_a(0x08d5f9a4UL))(iba_off(g_iba_pu, 0x3c8), (void*)g_iba_epoch, (void*)&iba_cb, 0, (void*)g_iba_run);
++    int id = ((Add)iba_a(0x08d5f9a4UL))(iba_off(g_iba_pu, iba_pu_exec_off()), (void*)g_iba_epoch, (void*)&iba_cb, 0, (void*)g_iba_run);
+     if (id == -1) g_iba_pending = 0;
+     pthread_mutex_unlock(g_iba_queue_mtx);
+     return id != -1;
+@@ -956,7 +1057,7 @@ static int aux_queue() {
+     g_aux_run[0] = (unsigned long)g_aux_run_vt;
+     g_aux_pending = 1;
+     typedef int (*Add)(void*, void*, void*, int, void*);
+-    int id = ((Add)iba_a(0x08d5f9a4UL))(iba_off(g_iba_pu, 0x3c8), (void*)g_iba_epoch, (void*)&aux_cb, 0, (void*)g_aux_run);
++    int id = ((Add)iba_a(0x08d5f9a4UL))(iba_off(g_iba_pu, iba_pu_exec_off()), (void*)g_iba_epoch, (void*)&aux_cb, 0, (void*)g_aux_run);
+     if (id == -1) g_aux_pending = 0;
+     pthread_mutex_unlock(g_aux_mtx);
+     return id != -1;
+@@ -1023,10 +1124,20 @@ struct NativeBackend {
+     bmw::PluginApp* app;
+     explicit NativeBackend(bmw::PluginApp* a) : app(a) {}
+     IbaState& state() { return g_iba; }
+-    bool held() { return g_dsp_pid || g_iba_layer || g_iba_source_changed || g_iba.owns_resources() || g_iba.pending(); }
++    bool held() { return g_dsp_pid || g_iba_layer ||
++#if AAP_CPL_STYLE
++        g_cpl_on ||
++#endif
++        g_iba_source_changed || g_iba.owns_resources() || g_iba.pending(); }
+     bool busy() { return held() || g_iba_restore_failed || g_iba_suspended; }
+     bool unlimited() { return true; }
+-    bool preflight(int) { if (!file_exists(AAP_LIVE)) { message("cicaalive not installed."); return false; } return true; }
++    bool preflight(int) {
++        if (!file_exists(AAP_LIVE)) { message("cicaalive not installed."); return false; }
++#if AAP_CPL_STYLE
++        if (!file_exists(AAP_CPL_LIB) || !file_exists(AAP_DSP_IMG)) { message("CarPlay (cic_cpl) not installed."); return false; }
++#endif
++        return true;
++    }
+     void select(int) {}
+     void prepare() { iba_check(app); }
+     bool restart() { iba_restart(); return g_iba.untouched() != 0; }
+@@ -1063,6 +1174,9 @@ static void auto_tick(bmw::PluginApp* app) {
+     }
+     menu_hold(mono_ms());
+     geometry_hold(app);
++#if AAP_CPL_STYLE
++    cpl_tick(app);
++#endif
+     pthread_mutex_lock(g_auto_mtx);
+     g_auto_need_tick = !g_auto_abort && g_auto_player.active();
+     pthread_mutex_unlock(g_auto_mtx);
+@@ -1151,6 +1265,9 @@ static volatile unsigned* g_ring = 0;
+  * did not come back until the map moved. cicaalive asks for an IDR when it attaches
+  * (want_idr), and libcicaa now answers that request at once (input_drain). */
+ static int live_video_ready() {
++#if AAP_CPL_STYLE
++    if (g_aa_vready) return g_aa_vready();
++#endif
+     if (!g_ring) {
+         int fd = shm_open("/cicaa_live", 0 /* O_RDONLY */);
+         if (fd < 0) return 0;
+@@ -1231,6 +1348,7 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
+         g_aa_input = (fn_input)dlsym(h, "cicaa_input");
+         g_aa_proj = (fn_int)dlsym(h, "cicaa_projection");
+         g_aa_project = (fn_void)dlsym(h, "cicaa_project");
++        g_aa_vready = (fn_int)dlsym(h, "cicaa_video_ready");     /* CPL build */
+         g_aa_mic_hold = (fn_vint)dlsym(h, "cicaa_mic_hold");          /* optional: microphone */
+         g_aa_speech_want = (fn_int)dlsym(h, "cicaa_speech_want");
+         if (!(g_aa_start && g_aa_busy && g_aa_status && g_aa_result)) { g_aa_start = 0; ui(app, MODEL_STATUS, "libcicaa.so incompatible"); return true; }
+@@ -1251,7 +1369,7 @@ static void status_line(bmw::PluginApp* app) {
+     static const char* const kMode[MODE_COUNT] = {"Normal", "Centred", "Left", "Right", "Stretched", "Full screen"};
+     g_iba_keep_audio = file_exists(AAP_AAUDIO_ON);
+     static const char* const kBtnText[] = {"Connect", "Disconnect", "Zoom Mode", "Switch Audio", "Logging", "Autoconnect"};
+-    for (unsigned i = 0; i < sizeof kBtnText / sizeof kBtnText[0]; ++i) ui(app, MODEL_BTN_FIRST + i, kBtnText[i]);
++    if (!g_fw2010) for (unsigned i = 0; i < sizeof kBtnText / sizeof kBtnText[0]; ++i) ui(app, MODEL_BTN_FIRST + i, kBtnText[i]);
+     char b[128]; unsigned n = put_str(b, 0, tr("Screen: "));
+     n = put_str(b, n, tr(kMode[screen_mode()]));
+     n = put_str(b, n, tr(g_iba_keep_audio ? " | AA Audio" : " | BT Audio"));
+@@ -1415,7 +1533,7 @@ static void location_activate(bmw::PluginApp* app) {
+     if (g_vd.ok) g_vd.activate(app, DATA_LOCATION, true);
+ }
+ static void language_activate(bmw::PluginApp* app) {
+-    if (g_lang_ok && app && !g_lang_act) { g_lang_act = 1; g_vd.activate(app, DATA_LANGUAGE, true); }
++    if (!g_fw2010 && g_lang_ok && app && !g_lang_act) { g_lang_act = 1; g_vd.activate(app, DATA_LANGUAGE, true); }
+ }
+ 
+ /* ======================= steering-wheel / panel skip keys -> phone ======================= */
+@@ -1542,6 +1660,82 @@ static void keys_restore() {
+     if (g_ptt_slot) { *g_ptt_slot = g_ptt_orig; g_ptt_slot = 0; }
+ }
+ 
++/* ======================= C13 "2010 framework" (port of AA 1.1.4e) =======================
++ * HmiMain B1009-500-1019C has no PluginApp::addHandlerWithMap. Linking it directly makes
++ * dlopen fail and the plugin disappears from the menu, so both overloads are looked up
++ * at run time. Without them: parcel handlers (page open -> status line) and the
++ * controller keys come from a hook on the TerminalUI key handler (C13 profile only,
++ * slot/original/code signature checked, restored in aap_destroy). */
++static bool onPageParcel(void* obj, const bmw::Parcel&) {
++    status_line(static_cast<bmw::PluginApp*>(obj));
++    return false;
++}
++static bool onTuiParcel(void*, const bmw::Parcel&) {
++    alog("terminalUI parcel event (no map framework)");
++    return false;
++}
++static void add2(bmw::PluginApp* app, unsigned id, unsigned kind, bool (*stub)(void*, const bmw::Parcel&)) {
++    Handler h; h.object = app; h.stub = stub; app->addHandler(id, kind, h);
++}
++typedef void (*AddMap1)(bmw::PluginApp*, unsigned, const KeyHandler&);
++typedef void (*AddMap2)(bmw::PluginApp*, unsigned, unsigned, const KeyHandler&);
++static void map_handlers_init(bmw::PluginApp* app, const KeyHandler& keys, const KeyHandler& focus, const KeyHandler& page) {
++    AddMap1 m1 = 0; AddMap2 m2 = 0;
++    void* h[2]; h[0] = dlopen(0, 2); h[1] = 0;
++    for (int i = 0; i < 2 && !(m1 && m2); ++i) {
++        if (i == 1) h[1] = dlopen("libAppFramework.A.so", 2);
++        if (!h[i]) continue;
++        if (!m1) m1 = (AddMap1)dlsym(h[i], "_ZN3bmw9PluginApp17addHandlerWithMapEjRKNS_8DelegateIbRKNS_3MapIjNS_7VariantEEEvvvEE");
++        if (!m2) m2 = (AddMap2)dlsym(h[i], "_ZN3bmw9PluginApp17addHandlerWithMapEjjRKNS_8DelegateIbRKNS_3MapIjNS_7VariantEEEvvvEE");
++    }
++    if (m1 && m2) {
++        m1(app, AA_KEYS, keys);
++        m2(app, AA_SCREEN, 1, focus);
++        m2(app, PAGE_MAIN, 1, page);         /* page opened -> fresh status line */
++        m2(app, PAGE_MAIN_FIRST, 1, page);
++        return;
++    }
++    g_fw2010 = 1;
++    alog("no addHandlerWithMap (2010 framework): parcel handlers");
++    add(app, AA_KEYS, &onTuiParcel);
++    add2(app, AA_SCREEN, 1, &onTuiParcel);
++    add2(app, PAGE_MAIN, 1, &onPageParcel);
++    add2(app, PAGE_MAIN_FIRST, 1, &onPageParcel);
++}
++
++/* TerminalUI key handler of the C13 HmiMain: (this, msg, field11, field12, field13).
++ * The hook calls the original first, then feeds the same fields as the map handler
++ * (11 = key | detents << 16, 12 = down, 13 = second byte) to key_dispatch. */
++static const unsigned char kTuiKeySig[32] = {
++    0x86, 0x2f, 0x96, 0x2f, 0xa6, 0x2f, 0xb6, 0x2f, 0xc6, 0x2f, 0xd6, 0x2f, 0xe6, 0x2f, 0xcb, 0xff,
++    0x22, 0x4f, 0x52, 0xc7, 0x51, 0xdc, 0x0c, 0x3c, 0xa8, 0x7f, 0xa8, 0x7f, 0xf3, 0x6e, 0x43, 0x6b};
++static const unsigned long kTuiSlotC13 = 0x08f857d0UL, kTuiOrigC13 = 0x08ced5bcUL;
++typedef int (*TuiKeyFn)(void*, void*, int, int, int);
++static unsigned long* g_tui_slot = 0;
++static unsigned long g_tui_orig = 0;
++static int tui_key_hook(void* self, void* msg, int f11, int f12, int f13) {
++    int r = ((TuiKeyFn)g_tui_orig)(self, msg, f11, f12, f13);
++    unsigned v[16];
++    for (unsigned i = 0; i < 16; ++i) v[i] = 0;
++    v[11] = (unsigned)f11; v[12] = (unsigned char)f12; v[13] = (unsigned char)f13;
++    key_dispatch(0, v, (1u << 11) | (1u << 12) | (1u << 13));
++    return r;
++}
++static void tui_hook_install() {
++    const IbaProfile* pr = iba_profile_select();
++    if (!pr || pr->xlat != kXlatC13) return;
++    unsigned long* slot = (unsigned long*)kTuiSlotC13;
++    unsigned long orig = *slot;
++    int ok = orig == kTuiOrigC13;
++    for (unsigned i = 0; ok && i < sizeof kTuiKeySig; ++i)
++        if (((const unsigned char*)orig)[i] != kTuiKeySig[i]) ok = 0;
++    if (ok) { g_tui_orig = orig; *slot = (unsigned long)&tui_key_hook; g_tui_slot = slot; }
++    alog_val("tui key hook", ok ? 1 : (int)*slot);
++}
++static void tui_hook_restore() {
++    if (g_tui_slot) { *g_tui_slot = g_tui_orig; g_tui_slot = 0; }
++}
++
+ extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
+                             const bmw::Bundle& dependencies, const bmw::Bundle& parameters) {
+     if (!name || !*name) return 0;
+@@ -1555,10 +1749,8 @@ extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
+     add(app, ACTION_LOGS, &onLogs);
+     add(app, ACTION_AUTO, &onAuto);
+     KeyHandler keys = {app, &onKeys}, focus = {app, &onFocus}, page = {app, &onPageFocus};
+-    app->addHandlerWithMap(AA_KEYS, keys);
+-    app->addHandlerWithMap(AA_SCREEN, 1, focus);
+-    app->addHandlerWithMap(PAGE_MAIN, 1, page);         /* page opened -> fresh status line */
+-    app->addHandlerWithMap(PAGE_MAIN_FIRST, 1, page);
++    map_handlers_init(app, keys, focus, page);
++    if (g_fw2010) tui_hook_install();
+     location_init(app);
+     u16_init();
+     g_hmi_tid = pthread_self();
+@@ -1577,8 +1769,12 @@ extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
+ extern "C" void aap_destroy(void* app) {
+     if (!app) return;
+     keys_restore();
++    tui_hook_restore();
+     if (g_aux_tid_ok) { g_aux_stop = 1; pthread_join(g_aux_tid, 0); g_aux_tid_ok = 0; }   /* no plugin code may run after unload */
+     auto_runtime_shutdown();
++#if AAP_CPL_STYLE
++    if (pthread_self() == g_iba_tid) cpl_show_end();
++#endif
+     if (g_iba_target_live && pthread_self() == g_iba_tid) {
+         typedef void (*Dtor)(void*); ((Dtor)iba_a(0x08d6ed6cUL))(g_iba_target); g_iba_target_live = 0;
+     }
+diff --git a/a/src/plugin/AAPlugin.xml b/b/src/plugin/AAPlugin.xml
+index a2fe220..97c513f 100644
+--- a/a/src/plugin/AAPlugin.xml
++++ b/b/src/plugin/AAPlugin.xml
+@@ -10,29 +10,20 @@
+       <hmiAction id="203" target="210" />
+       <raAction id="211" />
+       <raAction id="204" />
+-      <raAction id="191" />
+     </actions>
+     <models>
+       <raDataModel id="182" />
+       <raDataModel id="186" />
+-      <raDataModel id="240" />
+-      <raDataModel id="241" />
+-      <raDataModel id="242" />
+-      <raDataModel id="243" />
+-      <raDataModel id="244" />
+-      <raDataModel id="245" />
+       <raDataRequestModel id="230" modelType="vehicle.location" />
+-      <raDataRequestModel id="231" modelType="mmi.language" />
+     </models>
+     <hmiStates>
+       <hmiState id="10" text="Android Auto">
+         <components>
+-          <button id="11" action="181" text="Connect" model="240" />
+-          <button id="15" action="187" text="Disconnect" model="241" />
+-          <button id="12" action="185" text="Zoom Mode" model="242" />
+-          <button id="16" action="189" text="Switch Audio" model="243" />
+-          <button id="14" action="204" text="Logging" model="244" />
+-          <button id="17" action="191" text="Autoconnect" model="245" />
++          <button id="11" action="181" text="Connect" />
++          <button id="15" action="187" text="Disconnect" />
++          <button id="12" action="185" text="Zoom Mode" />
++          <button id="16" action="189" text="Switch Audio" />
++          <button id="14" action="204" text="Logging" />
+           <label id="13" text="Screen: " model="186" />
+         </components>
+       </hmiState>
+diff --git a/a/src/plugin/iba_profiles.h b/b/src/plugin/iba_profiles.h
+index d6cfa5e..938a726 100644
+--- a/a/src/plugin/iba_profiles.h
++++ b/b/src/plugin/iba_profiles.h
+@@ -291,6 +291,73 @@ static const IbaSigFix kSigFixF10[] = {
+     {0x0820cbe0UL, {0xe6,0x2f,0x22,0x4f,0xf3,0x6e,0x03,0xd1,0x0b,0x41,0x0c,0x74,0xe3,0x6f,0x26,0x4f,0x0b,0x00,0xf6,0x6e,0x48,0x35,0xd6,0x08,0x86,0x2f,0x96,0x2f,0xa6,0x2f,0xe6,0x2f}},
+ };
+ 
++/* C13: HmiMain B1009-500-1019C (E90, CIC software C13), uit AAPlugin.so 1.1.4e (libcicaa 1.4.3-vwd) */
++static const IbaXlat kXlatC13[] = {
++    {0x08201c58UL, 0x081c0ac8UL},
++    {0x0820cbe0UL, 0x081cb18cUL},
++    {0x082bcc2cUL, 0x0826da54UL},
++    {0x082bcc5cUL, 0x0826da84UL},
++    {0x082c2148UL, 0x08272f70UL},
++    {0x082c2268UL, 0x08273090UL},
++    {0x08938a00UL, 0x0887c370UL},
++    {0x08938b60UL, 0x0887c4d0UL},
++    {0x08add9d4UL, 0x089f79e0UL},
++    {0x08ae34e4UL, 0x089fd320UL},
++    {0x08aec82cUL, 0x08a065fcUL},
++    {0x08aecd98UL, 0x08a06b68UL},
++    {0x08aecdf4UL, 0x08a06bc4UL},
++    {0x08af0210UL, 0x08a09fe0UL},
++    {0x08af0278UL, 0x08a0a048UL},
++    {0x08b64d18UL, 0x08a7ddbcUL},
++    {0x08b65790UL, 0x08a7e664UL},
++    {0x08b6964cUL, 0x08a824acUL},
++    {0x08b9358cUL, 0x08aaa22cUL},
++    {0x08b935dcUL, 0x08aaa27cUL},
++    {0x08b9d1b0UL, 0x08ab2f40UL},
++    {0x08b9d308UL, 0x08ab3098UL},
++    {0x08b9d460UL, 0x08ab31f0UL},
++    {0x08ba0b60UL, 0x08ab68a0UL},
++    {0x08ba0bb0UL, 0x08ab68f0UL},
++    {0x08ce0fc4UL, 0x08be82a4UL},
++    {0x08ce111cUL, 0x08be83fcUL},
++    {0x08ce135cUL, 0x08be863cUL},
++    {0x08ce160cUL, 0x08be88ecUL},
++    {0x08ce328cUL, 0x08bea500UL},
++    {0x08ce354cUL, 0x08bea7c0UL},
++    {0x08ce3704UL, 0x08bea978UL},
++    {0x08ce40e4UL, 0x08beb220UL},
++    {0x08ce42c0UL, 0x08beb3fcUL},
++    {0x08ce4408UL, 0x08beb544UL},
++    {0x08ce464cUL, 0x08beb788UL},
++    {0x08ce4890UL, 0x08beb9ccUL},
++    {0x08ce48e0UL, 0x08beba1cUL},
++    {0x08d1a2fcUL, 0x08c1c1e8UL},
++    {0x08d1ae64UL, 0x08c1cd54UL},
++    {0x08d1b368UL, 0x08c1d258UL},
++    {0x08d1b450UL, 0x08c1d340UL},
++    {0x08d1ef70UL, 0x08c20d60UL},
++    {0x08d1f164UL, 0x08c20f54UL},
++    {0x08d1f8c4UL, 0x08c216b4UL},
++    {0x08d5c528UL, 0x08c5c818UL},
++    {0x08d5f9a4UL, 0x08c5f918UL},
++    {0x08d5fce4UL, 0x08c5fc58UL},
++    {0x08d60098UL, 0x08c6000cUL},
++    {0x08d6ebbcUL, 0x08c6dcc4UL},
++    {0x08d6ed6cUL, 0x08c6de84UL},
++    {0x091fda28UL, 0x08f34e7cUL},
++    {0x09207650UL, 0x08f3ecb0UL},
++    {0x0920cbbcUL, 0x08f44100UL},
++    {0x0922767cUL, 0x08f5dee0UL},
++    {0x092276c0UL, 0x08f5df24UL},
++    {0x09227ab4UL, 0x08f5e2d4UL},
++    {0x0922d2b8UL, 0x08f634c0UL},
++};
++static const IbaSigFix kSigFixC13[] = {
++    {0x08201c58UL, {0xe6,0x2f,0x22,0x4f,0xf3,0x6e,0x04,0xd1,0x12,0x24,0x04,0xd1,0x0b,0x41,0x04,0x74,0xe3,0x6f,0x26,0x4f,0x0b,0x00,0xf6,0x6e,0xc8,0x44,0xf6,0x08,0x78,0x0d,0x1c,0x08}},
++    {0x0820cbe0UL, {0xe6,0x2f,0x22,0x4f,0xf3,0x6e,0x03,0xd1,0x0b,0x41,0x0c,0x74,0xe3,0x6f,0x26,0x4f,0x0b,0x00,0xf6,0x6e,0x28,0x39,0xc6,0x08,0x86,0x2f,0x96,0x2f,0xa6,0x2f,0xe6,0x2f}},
++    {0x08d6ebbcUL, {0x86,0x2f,0xc6,0x2f,0xe6,0x2f,0x22,0x4f,0x17,0xc7,0x17,0xdc,0x0c,0x3c,0x17,0xd1,0x03,0x01,0xf3,0x6e,0x08,0x20,0x0c,0x8f,0x03,0x68,0x15,0xd1,0xc3,0x64,0x1c,0x34}},
++};
++
+ #define IBA_N(a) (sizeof(a) / sizeof((a)[0]))
+ static const IbaProfile kIbaProfiles[] = {
+     {"9283417A (E9x)", 0, 0, 0, 0},
+@@ -298,4 +365,5 @@ static const IbaProfile kIbaProfiles[] = {
+     {"B1107-501-1123S (F30 Rev 76617)", kXlatF30, IBA_N(kXlatF30), kSigFixF30, IBA_N(kSigFixF30)},
+     {"B1103-500-1048A (E9x LCI, C16A)", kXlatC16A, IBA_N(kXlatC16A), kSigFixC16A, IBA_N(kSigFixC16A)},
+     {"B1107-501-1123B (F10 1107)", kXlatF10, IBA_N(kXlatF10), kSigFixF10, IBA_N(kSigFixF10)},
++    {"B1009-500-1019C (E90 C13)", kXlatC13, IBA_N(kXlatC13), kSigFixC13, IBA_N(kSigFixC13)},
+ };
+diff --git a/a/src/plugin/iba_state.h b/b/src/plugin/iba_state.h
+index ec9eb21..1b57905 100644
+--- a/a/src/plugin/iba_state.h
++++ b/b/src/plugin/iba_state.h
+@@ -61,8 +61,12 @@ struct IbaState {
+    if(!sent[IBA_FILE])return IBA_FILE;
+    if(!deck_ready)return IBA_WAIT;
+   }
++#if !AAP_CPL_STYLE
++  /* CarPlay-style build: no IBA/DVD video route and no DVD sink start (as CarPlay):
++     the picture goes DSP -> L1 (RGB route), so nothing for HmiMain to capture or cut. */
+   if(!sent[IBA_CONNECT])return IBA_CONNECT;
+   if(!sent[IBA_START])return IBA_START;
++#endif
+   if(!sent[IBA_SHOW])return IBA_SHOW;
+   /* BT Audio: give C4 back right after the start (the request itself is kept: the
+      start sequence was only ever tested with it; it interrupts the CIC source for
+diff --git a/a/tools/build.py b/b/tools/build.py
+index 4381e0c..86a74b5 100644
+--- a/a/tools/build.py
++++ b/b/tools/build.py
+@@ -127,7 +127,7 @@ def build_libcicaa(t, b, mbedtls):
+     patched = patched_sources(b, mbedtls)
+     srcs = [patched.get(f.name, f) for f in sorted((mbedtls / 'library').glob('*.c'))
+             if f.name not in ('net_sockets.c', 'timing.c')]
+-    srcs += [SRC / 'libcicaa' / (n + '.c') for n in ('aa_core', 'aa_usb_qnx', 'cicaa', 'aa_video', 'aa_video_native')]
++    srcs += [SRC / 'libcicaa' / (n + '.c') for n in ('aa_core', 'aa_usb_qnx', 'cicaa', 'aa_video', 'aa_video_cpl')]
+     objs = []
+     cfg = (SRC / 'libcicaa/cicaa_config.h').stat().st_mtime   # mbed TLS objects depend on it
+     for f in srcs:

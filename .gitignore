@@ -1,0 +1,17 @@
+# build output and fetched dependencies
+aa/out*/
+aa/third_party/
+__pycache__/
+*.pyc
+# never commit: BMW firmware, certificates, keys
+*.key
+*.pk8
+*.pem
+*.crt
+*.p7b
+AAHU.*
+dsp_e9x.bin
+dvd_dm642*.bin
+# release zip goes to GitHub Releases
+release/
+*.zip

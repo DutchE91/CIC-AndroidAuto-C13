@@ -1,0 +1,2 @@
+# keep every file byte-exact (the installer and settings must stay LF on the stick)
+* -text
