@@ -1,0 +1,28 @@
+--- a/cpl/src/dsp/cicaalive/cicaalive.c	2026-12-15 23:14:03.787497700 +0100
++++ b/cpl/src/dsp/cicaalive/cicaalive.c	2026-12-15 23:14:03.980039500 +0100
+@@ -1290,6 +1290,9 @@
+     return n;
+ }
+ 
++#define VDD_MAX_H  576u     /* vddSetupDecoder's height limit */
++#define VDD_TALL_H 480u     /* c64avc C64AVC_TALL_MB_H * 16 */
++
+ /* video stream header, matching BMW writer_dm642 format */
+ static int send_header(const uint8_t *avcc, uint32_t n, unsigned w, unsigned h)
+ {
+@@ -1298,6 +1301,15 @@
+         0x0805f258, 0, 0x00010000, 0, 0, 0, 0, 0x01e00320, 0x00480000, 0x00480000, 0, 1,
+         0, 0, 0, 0, 0, 0, 0, 0x00180000, 0x0000ffff, 0x20, 0x0805e1a8 };
+     unsigned char blob[92];
++    /* vdd's vddSetupDecoder (DSP 2356132: 0x81f199c4) refuses a header taller than 576 lines ("Unsupported
++     * picture size"); dspload raises only its width limit. A tall stream (Android Auto's 1280x720 with its UI in
++     * the top 1280x480) is announced as VDD_TALL_H lines: c64avc reads the real size from the SPS, decodes the
++     * top rows only and outputs VDD_TALL_H lines (its tall-stream cut, C64AVC_TALL_MB_H). */
++    if (h > VDD_MAX_H) {
++        lg("HEADER %ux%u taller than vdd's %u lines: announced as %ux%u (c64avc decodes the top %u lines of the SPS's picture)",
++           w, h, VDD_MAX_H, w, VDD_TALL_H, VDD_TALL_H);
++        h = VDD_TALL_H;
++    }
+     memcpy(blob, tpl, sizeof blob);
+     blob[0x1c] = (unsigned char)w; blob[0x1d] = (unsigned char)(w >> 8);
+     blob[0x1e] = (unsigned char)h; blob[0x1f] = (unsigned char)(h >> 8);

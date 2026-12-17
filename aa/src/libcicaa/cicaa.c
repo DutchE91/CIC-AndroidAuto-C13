@@ -103,7 +103,7 @@ static void *worker(void *arg)
     g_t0 = now_s();
     g_logon = access(AAP_LOGS_ON, F_OK) == 0;
     if (g_logon) mkdir(AAP_LOGDIR, 0755);
-    lg("=== libcicaa " AAP_VERSION " ===");
+    lg("=== libcicaa " AAP_VERSION "+full2 (1280x720, varint session, ACK backpressure, no backlog key frames) ===");
     crt = slurp(AAP_DIR "/hu.crt", &cn);
     key = slurp(AAP_DIR "/hu.key", &kn);
     if (!crt || !key) {

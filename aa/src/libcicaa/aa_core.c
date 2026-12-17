@@ -51,7 +51,8 @@ typedef struct {
     unsigned char tin[65536]; size_t tin_r, tin_w;
     unsigned char tout[65536]; size_t tout_n;
     /* video */
-    int vfd; unsigned long vbytes, vframes; int vsession;
+    int vfd; unsigned long vbytes, vframes; unsigned long vsession;
+    unsigned vacks; unsigned long vacks_logged, vforced;   /* full2r: ACKs sent, at the last stats line, forced */
     int cfd; unsigned long cbytes;   /* v26 CAP1 framed capture */
 } aa_t;
 
@@ -289,10 +290,7 @@ static int video_cfg(unsigned *mw, unsigned *mh, unsigned *dpi)
         ++k;
     }
     if (k >= 3 && v[2] >= 60 && v[2] <= 400) *dpi = v[2];
-#if AAP_CPL_STYLE
-    g_video_topleft = 1;     /* the 1280x720 layout's margins are fixed (aap_paths.h); only the dpi is taken */
-    return 0;
-#endif
+    /* full2r: video.txt margins count again in the 1280x720 layout (cpl4 took only the dpi) */
     if (k >= 2 && v[0] <= 600 && v[1] <= 320) { *mw = v[0]; *mh = v[1]; return 1; }
     return 0;
 }
@@ -385,6 +383,32 @@ static void send_sensor_events(aa_t *a)
     a->lg("AA tx sensor event (driving=parked)");
 }
 
+/* full2r: send the AA video ACKs that are due. A frame is ACKed once cicaalive has read
+ * it from /cicaa_live (av_ack_take), so the phone (max_unacked 2) paces itself on the
+ * reader instead of filling the ring. flush (stream start/stop): ACK everything pending. */
+static int video_ack_pump(aa_t *a, int flush)
+{
+    pb_t ack; unsigned long st[9]; unsigned forced;
+    int n = 0;
+    while (n < 64 && av_ack_take(flush, &forced)) {
+        memset(&ack, 0, sizeof ack);
+        pb_u(&ack, 1, a->vsession); pb_u(&ack, 2, 1);
+        if (send_msg(a, CH_VIDEO, 0, AV_ACK, ack.b, ack.n)) return -1;
+        ++n; ++a->vacks;
+        if (forced && (++a->vforced <= 5 || a->vforced % 100 == 0))
+            a->lg("V62 video ACK forced after %lu ms: frame not read by the DSP side in time (%lu forced so far)",
+                  (unsigned long)forced, a->vforced);
+        if (a->vacks % 300 == 0) {
+            unsigned long d;
+            av_ack_get_stats(st);
+            d = a->vacks - a->vacks_logged; a->vacks_logged = a->vacks;
+            a->lg("V62 video ACK: acked %lu, pending %u (max %u), ring backlog %lu AUs / %lu KB, ACK delay avg %lu max %lu ms, forced %lu, flushed %lu, session %lu",
+                  a->vacks, (unsigned)st[5], (unsigned)st[6], st[3], st[4], d ? st[7] / d : 0UL, st[8], st[1], st[2], a->vsession);
+        }
+    }
+    return 0;
+}
+
 static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
 {
     size_t off = (id == AV_MEDIA_TS) ? 8 : 0;   /* u64 timestamp first */
@@ -413,9 +437,7 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
     ++a->vframes;
     if (a->vframes % 30 == 1)
         a->lg("AA video frames=%lu bytes=%lu", a->vframes, a->vbytes);
-    {   pb_t ack; memset(&ack, 0, sizeof ack);
-        pb_u(&ack, 1, (unsigned long)a->vsession); pb_u(&ack, 2, 1);
-        if (send_msg(a, CH_VIDEO, 0, AV_ACK, ack.b, ack.n)) return -1; }
+    if (video_ack_pump(a, 0)) return -1;   /* full2r: ACK when the reader took the frame */
     /* v47 LIVE1: reader (cicaalive) attached late -> force a fresh IDR by
        toggling video focus native(2) -> projected(1). */
     if (av_native_want_idr()) {
@@ -578,7 +600,7 @@ static int dispatch(aa_t *a, int *stage, char *summary, size_t sn)
         if (id == AV_SETUP_REQ) {
             hexline(a, "AA video setup", b, n);
             pb_u(&r, 1, 2);   /* MEDIA_STATUS READY [I] */
-            pb_u(&r, 2, 1);   /* max_unacked */
+            pb_u(&r, 2, 2);   /* max_unacked (full2r: 2, ACKs follow the reader) */
             pb_u(&r, 3, 0);   /* configs: index 0 */
             send_msg(a, CH_VIDEO, 0, AV_SETUP_RESP, r.b, r.n);
             memset(&r, 0, sizeof r);
@@ -589,15 +611,19 @@ static int dispatch(aa_t *a, int *stage, char *summary, size_t sn)
             return 0;
         }
         if (id == AV_START) {
+            unsigned long sid = 0; int has = 0;
             hexline(a, "AA video start", b, n);
-            /* field 1 = session id */
-            if (n >= 2 && b[0] == 0x08) a->vsession = b[1] & 0x7f;
+            if (video_ack_pump(a, 1)) return 1;   /* old stream: nothing will be read any more */
+            /* field 1 = session id, a protobuf varint (all bytes, not only the first) */
+            if (audio_uint(b, n, 1, &sid, &has) || !has)
+                a->lg("V62 video start without a readable session id: keeping %lu", a->vsession);
+            else a->vsession = sid;
             if (av_open(a->lg, AAP_STREAM_W, AAP_STREAM_H)) { snprintf(summary,sn,"V13 adapter not available"); return 1; }
             if (*stage < 6) *stage = 6;
-            snprintf(summary, sn, "VIDEO START session %d", a->vsession);
+            snprintf(summary, sn, "VIDEO START session %lu", a->vsession);
             return 0;
         }
-        if (id == AV_STOP) { av_close(); a->lg("AA video stop + V13 adapter closed"); return 0; }
+        if (id == AV_STOP) { av_close(); a->lg("AA video stop + V13 adapter closed"); return video_ack_pump(a, 1) != 0; }
         if (id == AV_VIDEO_FOCUS_REQ) {
             /* v49: VideoFocusRequest {1 disp, 2 mode, 3 reason}; mode 2 = NATIVE =
              * user pressed the AA "exit to car" button. */
@@ -637,6 +663,7 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
 
     memset(a, 0, sizeof *a);
     audio_reset();
+    av_ack_reset();
     a->t = t; a->lg = lg; a->vfd = -1; a->cfd = -1;
     mbedtls_entropy_init(&ent); mbedtls_ctr_drbg_init(&rng);
     mbedtls_x509_crt_init(&crt); mbedtls_pk_init(&key);
@@ -739,6 +766,7 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
         int r;
         if (av_failed()) { snprintf(summary,sn,"V13 video backend failure (see log)"); break; }
         input_drain(a);
+        if (video_ack_pump(a, 0)) { lg("AA video ACK send failed"); break; }
         r = read_msg(a, 20);
         if (r == 0) { ++idle; continue; }
         if (r < 0) { lg("AA session read rc=%d", r); break; }

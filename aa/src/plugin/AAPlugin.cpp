@@ -1369,8 +1369,9 @@ static void status_line(bmw::PluginApp* app) {
     static const char* const kMode[MODE_COUNT] = {"Normal", "Centred", "Left", "Right", "Stretched", "Full screen"};
     g_iba_keep_audio = file_exists(AAP_AAUDIO_ON);
     static const char* const kBtnText[] = {"Connect", "Disconnect", "Zoom Mode", "Switch Audio", "Logging", "Autoconnect"};
-    if (!g_fw2010) for (unsigned i = 0; i < sizeof kBtnText / sizeof kBtnText[0]; ++i) ui(app, MODEL_BTN_FIRST + i, kBtnText[i]);
-    char b[128]; unsigned n = put_str(b, 0, tr("Screen: "));
+    /* Button labels via models 240..245 (AAPlugin.xml model=), also on the 2010 framework (FULL4L). */
+    for (unsigned i = 0; i < sizeof kBtnText / sizeof kBtnText[0]; ++i) ui(app, MODEL_BTN_FIRST + i, kBtnText[i]);
+    char b[256]; unsigned n = put_str(b, 0, tr("Screen: "));
     n = put_str(b, n, tr(kMode[screen_mode()]));
     n = put_str(b, n, tr(g_iba_keep_audio ? " | AA Audio" : " | BT Audio"));
     if (file_exists(AAP_AUTO_ON)) n = put_str(b, n, tr(" | Auto"));
@@ -1500,6 +1501,8 @@ static bool onLanguage(void* obj, const bmw::Parcel& parcel) {
         g_lang_raw = (int)v;
         alog_val("CIC language (mmi.language)", (int)v);
         int l = aap_lang_from_cic((int)v);
+        char lb[64]; unsigned ln = put_str(lb, 0, "CIC language: using ");
+        ln = put_str(lb, ln, kAapLangName[l]); lb[ln] = 0; alog(lb);
         if (l != g_lang) { g_lang = l; if (obj) status_line(static_cast<bmw::PluginApp*>(obj)); }
     }
     return true;
@@ -1533,7 +1536,7 @@ static void location_activate(bmw::PluginApp* app) {
     if (g_vd.ok) g_vd.activate(app, DATA_LOCATION, true);
 }
 static void language_activate(bmw::PluginApp* app) {
-    if (!g_fw2010 && g_lang_ok && app && !g_lang_act) { g_lang_act = 1; g_vd.activate(app, DATA_LANGUAGE, true); }
+    if (g_lang_ok && app && !g_lang_act) { g_lang_act = 1; g_vd.activate(app, DATA_LANGUAGE, true); alog("CIC language: data update activated"); }
 }
 
 /* ======================= steering-wheel / panel skip keys -> phone ======================= */
@@ -1667,6 +1670,7 @@ static void keys_restore() {
  * controller keys come from a hook on the TerminalUI key handler (C13 profile only,
  * slot/original/code signature checked, restored in aap_destroy). */
 static bool onPageParcel(void* obj, const bmw::Parcel&) {
+    language_activate(static_cast<bmw::PluginApp*>(obj));
     status_line(static_cast<bmw::PluginApp*>(obj));
     return false;
 }

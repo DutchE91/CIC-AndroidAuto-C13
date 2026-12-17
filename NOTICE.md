@@ -8,7 +8,7 @@ Required Notice: Copyright (c) 2026 josemalm32 (https://github.com/josemalm32)
 
 * Source: https://github.com/josemalm32/bmw-cic-androidauto, release 1.1.2, plus the C13 profile and the
   CarPlay-style video route; this repository's changes are in `aa/` (version 1.1.2C13,
-  see `aa/CHANGES-vs-upstream-1.1.2.diff`).
+  see `aa/CHANGES-vs-upstream-1.1.2.diff` and `aa/history/`).
 * Stick files: `AAP/AAPlugin.so`, `AAPlugin.xml`, `AAPlugin.manifest`, `libcicaa.so`, `cicaalive` (built from `aa/`).
 * `AAP/aapsplash` and `AAP/dspload` are taken unchanged from the AAPlugin 1.4 package by josemalm32
   (same licence).
@@ -26,9 +26,12 @@ Licence text: `LICENSES/MBEDTLS-LICENSE.txt`.
 
 * Source: https://github.com/wdijahah/bmw-cic-mmi, commit `91ef794`.
 * `AAVIDEO/libcicplay.so`, `AAVIDEO/auxsrc` (source `cpl/`): GPL-3.0.
-* `AAVIDEO/h264blob.bin`: the c64avc DM642 H.264 decoder (`com/c64avc/`, GPL-3.0), built from that commit with the
-  patches in `dsp/` (CAVLC decoding, cabac inline fix, tall-stream cut), which are under GPL-3.0 as well.
-* `AAVIDEO/cicaalive`, `AAVIDEO/dspload` (source `cpl/src/dsp/`): derived from AAPlugin, PolyForm Noncommercial 1.0.0.
+* `AAVIDEO/h264blob*.bin` (and `AAVIDEO/alt_full4l/`): the c64avc DM642 H.264 decoder (`com/c64avc/`, GPL-3.0),
+  built from that commit with the patches in `dsp/full7/` (CAVLC decoding, tall-stream cut, speed-ups, profiling,
+  other DSP images), which are under GPL-3.0 as well. The per-image shims come from the public release `bf880fd`
+  of the same project.
+* `AAVIDEO/cicaalive` (source `cpl/src/dsp/cicaalive/` with the diffs in `video/`) and `AAVIDEO/dspload`
+  (source `cpl/src/dsp/dspload/` of release `bf880fd`, unchanged): derived from AAPlugin, PolyForm Noncommercial 1.0.0.
 * `AAVIDEO/install.sh` and `installer/`: adapted from the CPL-CIC_Plugin and AAPlugin installers.
 * Licence: `LICENSES/GPL-3.0.txt`. The upstream notice, with the components statically linked into
   `libcicplay.so` (mbed TLS, lwIP 2.2.1 BSD-3-Clause, Monocypher 4.0.2 CC0-1.0, FAAD2 2.11.4 GPL-2.0-or-later, …)

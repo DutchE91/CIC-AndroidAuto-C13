@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <time.h>
 #ifndef CICAA_HOST_TEST
 int access(const char *,int); /* unistd.h clashes with static lock */
 #define F_OK 0
@@ -22,6 +23,86 @@ static unsigned char sps[AV_PARAM],pps[AV_PARAM];
 static size_t nsps,npps;
 static aa_log_fn logger;
 void av_packet_free(av_packet *p) { free(p->data); memset(p,0,sizeof *p); }
+/* full2r: video ACK backpressure. One slot per accepted AA video message, in order.
+ * state 1 = queued for the reader, 2 = written to /cicaa_live at ringpos (ACK once the
+ * reader passed it), 3 = done (dropped, refused, config only: ACK at once). aa_core takes
+ * the head slot only when it may be ACKed; the phone keeps at most max_unacked in flight. */
+#define ACK_SLOTS 64
+#define ACK_FORCE_MS 500
+typedef struct { unsigned seq, state, ringpos; unsigned long t_ms; } ack_slot;
+static pthread_mutex_t ack_lock=PTHREAD_MUTEX_INITIALIZER;
+static ack_slot ack_tab[ACK_SLOTS];
+static unsigned ack_head,ack_count,ack_seq,ack_overflow;
+static unsigned ack_stats[9];   /* see av_ack_get_stats */
+static unsigned ack_now_ms(void) {
+ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
+ return (unsigned)t.tv_sec*1000u+(unsigned)(t.tv_nsec/1000000);
+}
+void av_ack_reset(void) {
+ pthread_mutex_lock(&ack_lock);
+ memset(ack_tab,0,sizeof ack_tab);ack_head=ack_count=0;ack_seq=0;ack_overflow=0;
+ memset(ack_stats,0,sizeof ack_stats);
+ pthread_mutex_unlock(&ack_lock);
+}
+static unsigned ack_add(unsigned state) {
+ unsigned seq;
+ pthread_mutex_lock(&ack_lock);
+ if(!++ack_seq)ack_seq=1;
+ seq=ack_seq;
+ if(ack_count<ACK_SLOTS) {
+  ack_slot *e=&ack_tab[(ack_head+ack_count)&(ACK_SLOTS-1)];
+  ack_count++;
+  e->seq=seq;e->state=state;e->ringpos=0;e->t_ms=ack_now_ms();
+  if(ack_count>ack_stats[6])ack_stats[6]=ack_count;
+ } else {ack_overflow++;seq=0;}   /* table full: ACKed at once by av_ack_take */
+ pthread_mutex_unlock(&ack_lock);return seq;
+}
+void av_ack_done(unsigned seq,int ok,unsigned ringpos) {
+ unsigned i;
+ if(!seq)return;
+ pthread_mutex_lock(&ack_lock);
+ for(i=0;i<ack_count;i++) {
+  ack_slot *e=&ack_tab[(ack_head+i)&(ACK_SLOTS-1)];
+  if(e->seq==seq && e->state==1) {e->state=ok?2:3;e->ringpos=ringpos;break;}
+ }
+ pthread_mutex_unlock(&ack_lock);
+}
+static void ack_flush(void) {   /* stream stopped: nothing left will be read */
+ unsigned i;
+ pthread_mutex_lock(&ack_lock);
+ for(i=0;i<ack_count;i++) {ack_slot *e=&ack_tab[(ack_head+i)&(ACK_SLOTS-1)];if(e->state==1)e->state=3;}
+ pthread_mutex_unlock(&ack_lock);
+}
+/* 1 = send one AA video ACK now. flush: ACK the head even if not read yet. */
+int av_ack_take(int flush,unsigned *forced_ms) {
+ int rc=0;
+ *forced_ms=0;
+ pthread_mutex_lock(&ack_lock);
+ if(ack_overflow) {ack_overflow--;rc=1;ack_stats[0]++;}
+ else if(ack_count) {
+  unsigned h=ack_head,age=ack_now_ms()-ack_tab[h].t_ms;
+  if(ack_tab[h].state==3 || (ack_tab[h].state==2 && av_ring_consumed(ack_tab[h].ringpos)))rc=1;
+  else if(flush) {rc=1;ack_stats[2]++;}
+  else if(age>ACK_FORCE_MS) {rc=1;ack_stats[1]++;*forced_ms=age;}
+  else goto out;
+  ack_stats[0]++;ack_stats[7]+=age;if(age>ack_stats[8])ack_stats[8]=age;
+  memset(&ack_tab[h],0,sizeof ack_tab[h]);ack_head=(ack_head+1)&(ACK_SLOTS-1);ack_count--;
+ }
+out:
+ pthread_mutex_unlock(&ack_lock);return rc;
+}
+/* out: acked, forced, flushed, AUs in the ring not yet read, ring backlog KB, pending,
+ * max pending, ACK delay sum and max (both since the last call) */
+void av_ack_get_stats(unsigned long out[9]) {
+ unsigned i,bytes=0;
+ pthread_mutex_lock(&ack_lock);
+ memcpy(out,ack_stats,sizeof ack_stats);
+ out[3]=0;out[5]=ack_count;
+ for(i=0;i<ack_count;i++)if(ack_tab[(ack_head+i)&(ACK_SLOTS-1)].state==2)out[3]++;
+ ack_stats[7]=0;ack_stats[8]=0;ack_stats[6]=ack_count;
+ pthread_mutex_unlock(&ack_lock);
+ if(av_ring_unread(&bytes))out[4]=bytes>>10;
+}
 void av_fail(const char *why) {
  pthread_mutex_lock(&lock); error=1; pthread_cond_broadcast(&ready); pthread_mutex_unlock(&lock);
  if(logger) logger("V13 ADAPTER_ERROR %s",why);
@@ -104,13 +185,15 @@ int av_push(int id,const unsigned char *in,size_t n) {
  if(drop_mode) {
   memcpy(sps,tsps,sn);nsps=sn;memcpy(pps,tpps,pn);npps=pn;
   if(frame.data)need_idr=0;
+  ack_add(3);
   rc=0;goto done; /* frees config/frame */
  }
  if(count+(config.data?1:0)+(frame.data?1:0)>AV_SLOTS)goto done;
  memcpy(sps,tsps,sn);nsps=sn;memcpy(pps,tpps,pn);npps=pn;
  if(changed)need_idr=1;
  if(config.data) {queue[(head+count++)%AV_SLOTS]=config;config.data=0;}
- if(frame.data) {queue[(head+count++)%AV_SLOTS]=frame;frame.data=0;need_idr=0;}
+ if(frame.data) {frame.ack=ack_add(1);queue[(head+count++)%AV_SLOTS]=frame;frame.data=0;need_idr=0;}
+ else ack_add(3);   /* parameter sets only: nothing for the reader to take */
  pthread_cond_broadcast(&ready);rc=0;
 done:
  av_packet_free(&config);av_packet_free(&frame);
@@ -134,4 +217,5 @@ void av_close(void) {
  pthread_mutex_lock(&lock);
  while(count) {av_packet_free(&queue[head]);head=(head+1)%AV_SLOTS;count--;}
  nsps=npps=0;pthread_mutex_unlock(&lock);
+ ack_flush();
 }

@@ -1,0 +1,139 @@
+diff --git a/shim/shim.c b/shim/shim.c
+index 1502fba..4804bb8 100644
+--- a/shim/shim.c
++++ b/shim/shim.c
+@@ -37,6 +37,7 @@
+ #include "rgbout.h"
+ #include "pcim.h"
+ #include "avcd_c64avc.h"
++#include "c64avc.h"
+ 
+ /* ------------------------------------------------------------------------------------------------ */
+ /* Sizes                                                                                            */
+@@ -593,6 +594,9 @@ static struct {
+ #endif
+ } PY;
+ 
++/* clock of the c64avc stage profile (c64avc_prof_reset) */
++static uint32_t prof_clk(void) { return HTIME(); }
++
+ /* htime since t0, 0 if the clock reads earlier than t0 (htime can step back by up to one tick, pcim.c) */
+ static uint32_t ht_since(uint32_t t0)
+ {
+@@ -1279,6 +1283,12 @@ static int32_t h264_get_picture(shim_inst_t *s, XDM_BufDesc *out, uint32_t *oa)
+              ht_us(PY.w_hold_max), shim_stats.n_pool_yield, ht_us(shim_stats.pool_hold_max), PY.n_rows));
+         PY.w_yield = PY.w_copy = PY.w_hold_max = 0;
+         dk_log();                   /* n, average in 0.1 ms, longest in ms: < 3, 3-8, 8-30, >= 30 KB */
++        if (c64avc_prof_clock)      /* per picture, in us; row includes dbk and rowcb */
++            LOG((L, "avc: prof parse %d recon %d dbk %d rowcb %d row %d us sl %d",
++                 ht_us(c64avc_prof.parse / SHIM_LOG_EVERY), ht_us(c64avc_prof.recon / SHIM_LOG_EVERY),
++                 ht_us(c64avc_prof.dbk / SHIM_LOG_EVERY), ht_us(c64avc_prof.rowcb / SHIM_LOG_EVERY),
++                 ht_us(c64avc_prof.row / SHIM_LOG_EVERY), c64avc_prof.slices));
++        c64avc_prof_reset(prof_clk);    /* the first window sets the clock */
+         s->t_sum = s->t_n = s->t_max = s->c_sum = 0;
+         s->t_idr_sum = s->t_idr_n = 0;
+     }
+diff --git a/src/c64avc.h b/src/c64avc.h
+index 88cb173..5341d7e 100644
+--- a/src/c64avc.h
++++ b/src/c64avc.h
+@@ -113,6 +113,14 @@ typedef struct c64avc_cfg {
+ 
+ typedef struct c64avc_dec c64avc_dec_t;
+ 
++/* Optional stage profile (timing only, no effect on the output): clock ticks summed over all slices since
++ * the last c64avc_prof_reset(). row includes dbk and rowcb. No clock (the default) = no timing. */
++typedef uint32_t (*c64avc_clock_fn)(void);
++typedef struct c64avc_prof { uint32_t parse, recon, dbk, rowcb, row, slices; } c64avc_prof_t;
++extern c64avc_clock_fn c64avc_prof_clock;
++extern c64avc_prof_t c64avc_prof;
++void c64avc_prof_reset(c64avc_clock_fn clock);
++
+ /* Initialize decoder in caller-provided L2 State + SDRAM memory. Returns handle (= l2_state) or NULL. */
+ c64avc_dec_t *c64avc_init(const c64avc_cfg_t *cfg);
+ 
+diff --git a/src/c64avc_dec.c b/src/c64avc_dec.c
+index e5f335a..5a6ec5d 100644
+--- a/src/c64avc_dec.c
++++ b/src/c64avc_dec.c
+@@ -891,6 +891,16 @@ static void dec_bs_refill(dec_bs_stream_t *bs, c64avc_cabac_t *c, int track_base
+     c->end = bs->buf + bs->len;
+ }
+ 
++/* Stage profile (c64avc.h); blob_init zeroes .bss/.far, so no clock until c64avc_prof_reset() sets one. */
++c64avc_clock_fn c64avc_prof_clock;
++c64avc_prof_t c64avc_prof;
++void c64avc_prof_reset(c64avc_clock_fn clock)
++{
++    memset(&c64avc_prof, 0, sizeof(c64avc_prof));
++    c64avc_prof_clock = clock;
++}
++#define PROF_NOW() (c64avc_prof_clock ? c64avc_prof_clock() : 0u)
++
+ /* End-of-MB-row pipeline (30 calls/frame, cold in SDRAM): save intra_top, deblock, row_cb, QDMA flush + L2 pad, yield.
+  * Returns 1 if yield_cb may have clobbered L2SCR (caller must reload bs_buf). */
+ #ifdef _TMS320C6X
+@@ -917,22 +927,27 @@ static int dec_finish_mb_row(c64avc_dec_t *dec, const c64avc_sps_t *sps, uint32_
+     uint8_t *left_uv  = scr->ref_buf[0] + 1280u;   /* 10 * 32 = 320 B (1280..1599) */
+     uint8_t *right_uv = scr->ref_buf[0] + 1600u;   /* 10 * 32 = 320 B (1600..1919) */
+     uint32_t r;
++    uint32_t t_prof;
+ 
+     /* 1. Save un-deblocked bottom row for row (mb_y + 1) intra prediction (L2 -> L2) */
+     dec_copy_l2_aligned16(dec->intra_top_y, scr->row_y[15], width_px);
+     dec_copy_l2_aligned16(dec->intra_top_uv, scr->row_uv[7], width_px);
+ 
+     /* 2. Deblock MB row mb_y in-place in L2 SRAM (reads row mb_y - 1 metadata from dec->top_mb) */
++    t_prof = PROF_NOW();
+     c64avc_deblock_mb_row(dec, mb_y);
++    c64avc_prof.dbk += PROF_NOW() - t_prof;
+ 
+     /* 3. Optional direct-from-L2 finalized-row callback */
+     if (dec->row_cb != NULL) {
++        t_prof = PROF_NOW();
+         dec->row_cb(dec->row_cb_user, y_start, width_px,
+                     n_top ? dec->dbk_top_y[0] : NULL,
+                     n_top ? dec->dbk_top_uv[0] : NULL,
+                     n_top,
+                     scr->row_y[0], scr->row_uv[0], n_cur,
+                     C64AVC_MAX_WIDTH);
++        c64avc_prof.rowcb += PROF_NOW() - t_prof;
+     }
+ 
+     /* 4. Start dbk_top QDMA flush first so pad-strip build & top_mb copy overlap EDMA */
+@@ -1215,6 +1230,7 @@ CAV_HOT static int dec_decode_slice_data_cavlc(c64avc_dec_t *dec,
+         dec->chg_full = 1u;
+     }
+     c64avc_cavlc_slice_start(dec);
++    c64avc_prof.slices++;
+ 
+     while (mb_idx < total_mbs) {
+         uint32_t batch_x0 = mb_x;
+@@ -1222,6 +1238,7 @@ CAV_HOT static int dec_decode_slice_data_cavlc(c64avc_dec_t *dec,
+         int eos = 0;
+         int has_pref0 = 0;
+         c64avc_mc_job_t pref0_job;
++        uint32_t t_prof = PROF_NOW();
+ 
+         if (mb_x == 0u) {
+             memset(&dec->left_mb, 0, sizeof(dec->left_mb));
+@@ -1265,7 +1282,11 @@ CAV_HOT static int dec_decode_slice_data_cavlc(c64avc_dec_t *dec,
+             }
+         }
+ 
++        c64avc_prof.parse += PROF_NOW() - t_prof;
++        t_prof = PROF_NOW();
+         c64avc_reconstruct_mb_batch(dec, batch_x0, mb_y, n, has_pref0, &pref0_job);
++        c64avc_prof.recon += PROF_NOW() - t_prof;
++        t_prof = PROF_NOW();
+ 
+         if (batch_x0 + n == mb_w) {
+             int yielded;
+@@ -1276,6 +1297,7 @@ CAV_HOT static int dec_decode_slice_data_cavlc(c64avc_dec_t *dec,
+                 if (mb_y + 1u < mb_h && (mb_y + 1u) < dec->chg_rows_cap) dec->chg_rows[mb_y + 1u] = 1u;
+             }
+             yielded = cav_finish_mb_row(dec, sps, mb_y);
++            c64avc_prof.row += PROF_NOW() - t_prof;
+             if (yielded && eos == 0 && mb_idx < total_mbs) {
+                 uint32_t keep_back = (pre_off >= 4u) ? 4u : pre_off;
+                 uint32_t drop = pre_off - keep_back;

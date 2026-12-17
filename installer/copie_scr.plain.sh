@@ -1,11 +1,10 @@
 #!/bin/ksh
-# CIC-AndroidAuto-C13 installer: Android Auto only (AAPlugin 1.1.2C13 with the DSP video path, 1280x720
-# full-width picture and the CAVLC H.264 blob) for the BMW CIC HIGH C13. Encoded as /fs/usb0/copie_scr.sh; the CIC runs it only during boot.
+# Android Auto only installer (AAPlugin 1.4, build AAV1.1.4e, with the DSP video path and the
+# CAVLC H.264 blob) for the BMW CIC HIGH. Encoded as /fs/usb0/copie_scr.sh; the CIC runs it only during boot.
 #
 #  0. One splash for the whole run: AAP/aapsplash (the original Android Auto splash), fed through /tmp/aap_progress.
 #  1. Android Auto part (when AAP/ is on the stick): logs -> AALOGS/, HDD files in /mnt/hbdebug/aap,
-#     settings, plugin Plugins/AAP (+ alt HmiMain copies) (AA's own DSP image dvd_dm642_aa.bin is not used
-#     on this route and not touched),
+#     settings, its own DSP image dvd_dm642_aa.bin, plugin Plugins/AAP (+ alt HmiMain copies),
 #     removal of the old Plugins/CMD demo. Uses its own helper AAP/dspload.
 #  2. AA video part (when AAVIDEO/ is on the stick): AAVIDEO/install.sh. Android Auto's picture runs
 #     through /mnt/hbdebug/cpl (cicaalive, dspload, h264blob.bin, DSP image dvd_dm642_cpl.bin, libcicplay.so,
@@ -59,10 +58,23 @@ helper() {
  "$2" verify "$2" "$1" || { echo "HELPER_BAD $1"; return 1; }
  V=$2
 }
+# usbdir DIR...: make each directory level in turn (parents first), never "mkdir" with -p: on the CIC that
+# also tries mkdir /fs, which fails with "Function not implemented" instead of "exists", and gives up.
+usbdir() {
+ for D in "$@"; do [ -d "$D" ] || mkdir "$D" || return 1; done
+}
 # unplug NAME DIR STEM: remove a plugin from flash (and the alt HmiMain copies), backup to the stick first
 unplug() {
  if [ ! -d "$2" ]; then echo "UNINSTALL_$1 nothing on flash"; return 0; fi
- mkdir -p "$USB/UNINSTALLED/$1" && cp "$2"/* "$USB/UNINSTALLED/$1/" || { echo "UNINSTALL_$1 BACKUP_FAILED_NO_CHANGE"; return 1; }
+ set -- "$1" "$2" "$3" "$2"/*
+ if [ ! -e "$4" ]; then
+  mount -uw /mnt/EFS_RO || mount -u -w /dev/fs0p3 /mnt/EFS_RO || { echo "UNINSTALL_$1 empty dir left (flash not writable)"; return 0; }
+  rmdir "$2" && echo "UNINSTALL_$1 empty dir removed $2"
+  flush; mount -ur /mnt/EFS_RO || mount -u -r /dev/fs0p3 /mnt/EFS_RO; flush
+  return 0
+ fi
+ set -- "$1" "$2" "$3"
+ usbdir "$USB/UNINSTALLED" "$USB/UNINSTALLED/$1" && cp "$2"/* "$USB/UNINSTALLED/$1/" || { echo "UNINSTALL_$1 BACKUP_FAILED_NO_CHANGE"; return 1; }
  flush
  mount -uw /mnt/EFS_RO || mount -u -w /dev/fs0p3 /mnt/EFS_RO || { echo "UNINSTALL_$1 REMOUNT_RW_FAIL_NO_CHANGE"; return 1; }
  rm -f "$2"/* && rmdir "$2" && echo "UNINSTALLED_$1 $2" || echo "UNINSTALL_$1 REMOVE_FAILED"
@@ -89,7 +101,7 @@ aa_install() {
  # ---- 1. logs CIC -> stick ----
  prog "5 AA: SAVING LOGS"
  if [ -d "$DIR/logs" ]; then
-  mkdir -p "$USB/AALOGS"
+  usbdir "$USB/AALOGS"
   for F in "$DIR"/logs/*; do
    [ -f "$F" ] || continue
    B=${F##*/}
@@ -133,25 +145,45 @@ aa_install() {
   if "$V" verify "$DIR/$N.txt" "$F"; then echo "SETTING_SAME $N.txt"
   else cp "$F" "$DIR/$N.txt" && echo "SETTING_INSTALLED $N.txt: $W"; fi
  done
- # Audio mode (combined build): AA Audio is the default, because in BT Audio mode the plugin releases the
- # CIC audio source after the video starts, which freezes AA on the C13. AA Audio = empty aaaudio.on present
- # (the plugin's "Switch Audio" button toggles the same file). AAAUDIO.OFF (any case) on the stick -> BT Audio.
+ # Audio mode (FULL7): BT Audio is the default and the installer never switches to AA Audio by itself.
+ # AA Audio = empty aaaudio.on present (the plugin's "Switch Audio" button toggles the same file, and that
+ # choice is kept on every later insert). Once per car (marker audio_bt.default) an aaaudio.on that an older
+ # installer created is removed. AAAUDIO.ON / AAAUDIO.OFF (any case) on the stick force the mode.
  # Read at each AA start: never a reboot.
  if [ -f "$USB/AAAUDIO.OFF" ] || [ -f "$USB/aaaudio.off" ]; then
   if [ -f "$DIR/aaaudio.on" ]; then rm -f "$DIR/aaaudio.on"; echo "AUDIO_MODE BT (aaaudio.on removed, AAAUDIO.OFF on stick)"
   else echo "AUDIO_MODE_SAME BT"; fi
+ elif [ -f "$USB/AAAUDIO.ON" ] || [ -f "$USB/aaaudio.on" ]; then
+  if [ -f "$DIR/aaaudio.on" ]; then echo "AUDIO_MODE_SAME AA"
+  else : > "$DIR/aaaudio.on" && echo "AUDIO_MODE AA (aaaudio.on created, AAAUDIO.ON on stick)" || echo "AUDIO_MODE_FAILED"; fi
+ elif [ ! -f "$DIR/audio_bt.default" ]; then
+  [ -f "$DIR/aaaudio.on" ] && rm -f "$DIR/aaaudio.on"
+  : > "$DIR/audio_bt.default"
+  echo "AUDIO_MODE BT (FULL7 default, set once; Switch Audio still toggles)"
  elif [ -f "$DIR/aaaudio.on" ]; then
-  echo "AUDIO_MODE_SAME AA"
+  echo "AUDIO_MODE_SAME AA (chosen with Switch Audio)"
  else
-  : > "$DIR/aaaudio.on" && echo "AUDIO_MODE AA (aaaudio.on created)" || echo "AUDIO_MODE_FAILED"
+  echo "AUDIO_MODE_SAME BT"
  fi
  for N in geomzoom geomwide; do
   [ -f "$DIR/$N.txt" ] && { rm -f "$DIR/$N.txt"; echo "SETTING_REMOVED $N.txt (geometry is built in)"; }
  done
- # AA's own DSP image (dvd_dm642_aa.bin, IBA/DVD route) is not used: the picture goes through the AA video
- # part (/mnt/hbdebug/cpl/dvd_dm642_cpl.bin with h264blob.bin). No BMW DSP firmware on this stick; an
- # existing dvd_dm642_aa.bin on the CIC is left untouched.
- echo "AA_DSP_IMAGE_NOT_USED (video via AAVIDEO)"
+ # DSP image: always rebuilt from the car's own copy with AA's dspload, installed only if different.
+ prog "30 AA: PATCHING DSP"
+ DSRC=
+ [ -f "$PAY/dsp_e9x.bin" ] && { DSRC="$PAY/dsp_e9x.bin"; echo "DSP_SOURCE E9x image from the stick"; }
+ # C13: AA's dspload does not know the C13 image (3458252 bytes); AAV1.1.4e only patched with AAP/dsp_e9x.bin,
+ # which is not on this stick. Then the dvd_dm642_aa.bin that is already on the CIC is kept and the plugin is
+ # still installed (before: the whole AA part stopped here, rc=83). This AA build (1.1.2C13)
+ # does not use this image at all (it uses /mnt/hbdebug/cpl/dvd_dm642_cpl.bin, from the AA video part).
+ if "$V" patch /tmp/aap_dsp.bin $DSRC; then
+  inst /tmp/aap_dsp.bin "$DIR/dvd_dm642_aa.bin" 644 || { rm -f /tmp/aap_dsp.bin; return 83; }
+ elif [ -f "$DIR/dvd_dm642_aa.bin" ]; then
+  echo "DSP_PATCH_SKIPPED unknown DSP image, existing dvd_dm642_aa.bin kept"
+ else
+  echo DSP_PATCH_FAILED_UNKNOWN_DSP_IMAGE; rm -f /tmp/aap_dsp.bin; return 83
+ fi
+ rm -f /tmp/aap_dsp.bin
 
  # ---- 2b. plugin on flash ----
  prog "40 AA: INSTALLING PLUGIN"
@@ -161,7 +193,7 @@ aa_install() {
  [ -f "$LEGACY/CicMenuDemo.so" ] && LCHG=1
  if [ "$PCHG" = 1 ] || [ "$LCHG" = 1 ]; then
   if [ "$LCHG" = 1 ]; then
-   mkdir -p "$USB/AALEGACY"
+   usbdir "$USB/AALEGACY"
    cp "$LEGACY"/* "$USB/AALEGACY/" || { echo LEGACY_BACKUP_FAILED_NO_CHANGE; return 84; }
    echo "LEGACY_BACKED_UP"
   fi
@@ -221,8 +253,19 @@ flush
 # and so do the HDD folders only CarPlay uses. The MFi key files are deleted, never copied.
 prog "45 REMOVING OLD PLUGIN"
 echo "==== OLD PLUGIN CLEAN-UP ===="
-if [ -d "$PLUG/CPL" ]; then
- if mkdir -p "$USB/UNINSTALLED/CPL" && cp "$PLUG/CPL"/* "$USB/UNINSTALLED/CPL/"; then
+# FULL7: an EMPTY Plugins/CPL (CarPlay files already gone) is not an error: only the empty directory is
+# removed, quietly (no FAILED, no CHANGED, so no reboot). "cp DIR/*" fails on an empty directory.
+CPL_EMPTY=0
+if [ -d "$PLUG/CPL" ]; then set -- "$PLUG/CPL"/*; [ -e "$1" ] || CPL_EMPTY=1; fi
+if [ "$CPL_EMPTY" = 1 ]; then
+ if mount -uw /mnt/EFS_RO || mount -u -w /dev/fs0p3 /mnt/EFS_RO; then
+  rmdir "$PLUG/CPL" && echo "CARPLAY_PLUGIN_EMPTY_DIR_REMOVED $PLUG/CPL" || echo "CARPLAY_PLUGIN_EMPTY_DIR_LEFT $PLUG/CPL"
+  flush; mount -ur /mnt/EFS_RO || mount -u -r /dev/fs0p3 /mnt/EFS_RO; flush
+ else
+  echo "CARPLAY_PLUGIN_EMPTY_DIR_LEFT $PLUG/CPL (flash not writable, harmless)"
+ fi
+elif [ -d "$PLUG/CPL" ]; then
+ if usbdir "$USB/UNINSTALLED" "$USB/UNINSTALLED/CPL" && cp "$PLUG/CPL"/* "$USB/UNINSTALLED/CPL/"; then
   flush
   if mount -uw /mnt/EFS_RO || mount -u -w /dev/fs0p3 /mnt/EFS_RO; then
    rm -f "$PLUG/CPL"/* && rmdir "$PLUG/CPL" && { echo "CARPLAY_PLUGIN_REMOVED $PLUG/CPL (backup UNINSTALLED/CPL)"; CHANGED=1; } || { echo "CARPLAY_PLUGIN_REMOVE_FAILED"; FAILED="$FAILED PLUGIN_CLEANUP"; }
@@ -238,7 +281,9 @@ else
 fi
 for ALT in /mnt/hbuser/*/ro/Plugins/CPL; do
  [ -d "$ALT" ] || continue
- rm -f "$ALT"/* && rmdir "$ALT" && { echo "CARPLAY_PLUGIN_REMOVED $ALT"; CHANGED=1; }
+ set -- "$ALT"/*
+ if [ -e "$1" ]; then rm -f "$ALT"/* && rmdir "$ALT" && { echo "CARPLAY_PLUGIN_REMOVED $ALT"; CHANGED=1; }
+ else rmdir "$ALT" && echo "CARPLAY_PLUGIN_EMPTY_DIR_REMOVED $ALT"; fi
 done
 for D in /mnt/hbdebug/cpl/mfi /mnt/hbdebug/cpl/icons /mnt/hbdebug/cpl/state; do
  [ -d "$D" ] || continue

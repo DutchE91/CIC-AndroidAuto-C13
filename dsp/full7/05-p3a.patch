@@ -1,0 +1,74 @@
+diff --git a/shim/blob/blob_c64avc.cmd b/shim/blob/blob_c64avc.cmd
+index ece0015..628291d 100644
+--- a/shim/blob/blob_c64avc.cmd
++++ b/shim/blob/blob_c64avc.cmd
+@@ -198,6 +198,12 @@ SECTIONS
+         c64avc_cabac.obj(.c64avc_hot:_cav_vlc)
+         c64avc_cabac.obj(.c64avc_hot:_cav_ue)
+         c64avc_cabac.obj(.c64avc_hot:_cav_more_data)
++        c64avc_cabac.obj(.c64avc_hot:_cav_u)
++        c64avc_cabac.obj(.c64avc_hot:_cav_se)
++        c64avc_cabac.obj(.c64avc_hot:_cav_nc)
++        c64avc_cabac.obj(.c64avc_hot:_cav_store)
++        c64avc_cabac.obj(.c64avc_hot:_mvp_partition)
++        c64avc_cabac.obj(.c64avc_hot:_mvp_fill)
+         c64avc_cabac.obj(.c64avc_hot:*)     /* any other CAVLC hot function (inlining decides) */
+         c64avc_dec.obj(.c64avc_hot:*)
+ #endif
+diff --git a/src/c64avc_cabac.c b/src/c64avc_cabac.c
+index 792bf7c..36674ab 100644
+--- a/src/c64avc_cabac.c
++++ b/src/c64avc_cabac.c
+@@ -1320,9 +1320,10 @@ static uint32_t mvp_predict(int ra, int rb, int rc, uint32_t ma, uint32_t mb, ui
+     return mvp_median(ma, mb, mc);
+ }
+ 
+-/* also on the DSP (MV_ASM): the CAVLC parser (c64avc_cavlc.inc) uses the C versions */
++/* also on the DSP (MV_ASM): the CAVLC parser (c64avc_cavlc.inc) uses the C versions; in the AA layout
++ * (C64AVC_CAVLC_HOT) the CAVLC parser runs from .c64avc_hot, so they go there too */
+ #if 1
+-#if defined(MV_ASM)
++#if defined(MV_ASM) && !defined(C64AVC_CAVLC_HOT)
+ #define CAV_STATIC static
+ #else
+ #define CAV_STATIC HOT_STATIC
+diff --git a/src/c64avc_cavlc.inc b/src/c64avc_cavlc.inc
+index 65e3cc2..2e43221 100644
+--- a/src/c64avc_cavlc.inc
++++ b/src/c64avc_cavlc.inc
+@@ -117,7 +117,7 @@ static void cav_skip(c64avc_cabac_t *c, uint32_t n)
+     c->ptr += pos >> 3;
+     c->bits_left = (int32_t)(pos & 7u);
+ }
+-static uint32_t cav_u(c64avc_cabac_t *c, uint32_t n)       /* n = 1..25 */
++CAV_HOT static uint32_t cav_u(c64avc_cabac_t *c, uint32_t n)       /* n = 1..25 */
+ {
+     const uint32_t v = cav_peek32(c) >> (32u - n);
+     cav_skip(c, n);
+@@ -139,7 +139,7 @@ CAV_HOT static uint32_t cav_ue(c64avc_cabac_t *c)
+     cav_skip(c, 2u * lz + 1u);
+     return v;
+ }
+-static int32_t cav_se(c64avc_cabac_t *c)
++CAV_HOT static int32_t cav_se(c64avc_cabac_t *c)
+ {
+     const uint32_t k = cav_ue(c);
+     return (k & 1u) ? (int32_t)((k + 1u) >> 1) : -(int32_t)(k >> 1);
+@@ -310,7 +310,7 @@ CAV_HOT static int cav_block(c64avc_cabac_t *c, int nc, int max, int16_t *dst, c
+     return tc;
+ }
+ 
+-static int cav_nc(int a_ok, int na, int b_ok, int nb)
++CAV_HOT static int cav_nc(int a_ok, int na, int b_ok, int nb)
+ {
+     if (a_ok && b_ok) {
+         return (na + nb + 1) >> 1;
+@@ -449,7 +449,7 @@ void c64avc_cavlc_slice_start(c64avc_dec_t *dec)
+ }
+ 
+ /* Store the MB's edge counts for its right and lower neighbours */
+-static void cav_store(uint32_t mb_x, const uint8_t tcy[16], const uint8_t tccb[4], const uint8_t tccr[4])
++CAV_HOT static void cav_store(uint32_t mb_x, const uint8_t tcy[16], const uint8_t tccb[4], const uint8_t tccr[4])
+ {
+     int i;
+     for (i = 0; i < 4; i++) {

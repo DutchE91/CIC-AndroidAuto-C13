@@ -60,7 +60,8 @@ aav_switches() {
 
 # The DSP pieces. The blob first: dspload patch puts $VDIR/h264blob.bin into the image, so a changed blob gives
 # a new image (and the one reboot). The stick decides: AAVIDEO/h264blob.bin checked, then installed; not on the
-# stick (or bad) -> the CIC's copy is removed. h264blob.bin is for DSP image 2356132-20100420 (C13). A blob dspload
+# stick (or bad) -> the CIC's copy is removed. h264blob.bin is for DSP image 2356132-20100420 (C13); other images
+# take AAVIDEO/h264blob_<image>.bin (2363004 C1A; 2362340, 2362232, 2026684 need a dspload that knows them). A blob dspload
 # refuses for this image (rc 6) is removed and the image built without it (no picture).
 # The image is always rebuilt from the car's own copy and installed only if different.
 aav_dsp() {
@@ -68,6 +69,15 @@ aav_dsp() {
     inst "$VPAY/dspload" "$VDIR/dspload" 755 || return 1
     BLOB="$VDIR/h264blob.bin"
     SB="$VPAY/h264blob.bin"
+    "$V" image 2363004 && SB="$VPAY/h264blob_2363004.bin"
+    "$V" image 2362340 && SB="$VPAY/h264blob_2362340.bin"
+    "$V" image 2362232 && SB="$VPAY/h264blob_2362232.bin"
+    "$V" image 2026684 && SB="$VPAY/h264blob_2026684.bin"
+    # FULL7: AAVSET/oldblob.on on the stick -> the FULL4L decoder from AAVIDEO/alt_full4l/ (same file names),
+    # to go back to the old decoder alone. Remove the file and insert again to return to the new one.
+    if [ -f "$USB/AAVSET/oldblob.on" ] && [ -f "$VPAY/alt_full4l/${SB##*/}" ]; then
+        SB="$VPAY/alt_full4l/${SB##*/}"; echo "DSP_BLOB_ALT FULL4L (AAVSET/oldblob.on)"
+    fi
     echo "DSP_BLOB_FILE $SB"
     if [ -f "$SB" ]; then
         if "$V" blob "$SB"; then
@@ -208,7 +218,7 @@ aav_info() {
     if [ ! -f "$USB/CICINFO/HmiMain" ]; then
         for H in "$HM" /mnt/EFS_RO/Hmi/bin/HmiMain /usr/Hmi/bin/HmiMain /mnt/EFS_RO/bin/HmiMain; do
             [ -f "$H" ] || continue
-            mkdir -p "$USB/CICINFO" && cp "$H" "$USB/CICINFO/HmiMain" && echo "HMIMAIN_COPIED $H" >>"$I"
+            { [ -d "$USB/CICINFO" ] || mkdir "$USB/CICINFO"; } && cp "$H" "$USB/CICINFO/HmiMain" && echo "HMIMAIN_COPIED $H" >>"$I"
             break
         done
         [ -f "$USB/CICINFO/HmiMain" ] || echo "HMIMAIN_NOT_COPIED (only needed for an HMI build without a profile; see the Hmi folders above)" >>"$I"

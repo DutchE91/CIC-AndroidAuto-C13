@@ -1,0 +1,104 @@
+--- a/cpl/src/dsp/cicaalive/cicaalive.c
++++ b/cpl/src/dsp/cicaalive/cicaalive.c
+@@ -270,6 +270,13 @@
+  * so raising rtprio keeps buffer returns and packet dispatch responsive under HMI load. */
+ static int g_rtprio;
+ static unsigned g_vflow_arg, g_vpics_arg;
++/* DSP gate (on by default, vgate=N, 0 = off): a new picture goes to the DSP only while at most VGATE_PICS pictures are
++ * sent and not yet decoded (RGB block +0x70). The rest waits in /cicaa_live, so libcicaa's ACK (sent once this reader
++ * took the frame) comes later and the phone's unacked window holds its encoder: no backlog builds up in the DSP's
++ * queue. Nothing is dropped or reordered; see video_wait in live.inc for the rails (route off, no progress). */
++#define VGATE_PICS 2u
++static unsigned g_vgate = VGATE_PICS;
++static struct { unsigned waits, sends, infl_max; uint64_t wait_us, wait_max; } g_vg;   /* main loop; per VGATE line */
+ static struct {            /* main loop; reset at every PACE line */
+     unsigned cu_asks, cu_jumps, cu_drops, pics_max; uint32_t cu_age_max;
+     unsigned vh_f, vh_to; uint32_t vh_f_max, fl_max;                                                      /* video */
+@@ -1572,6 +1579,7 @@
+     /* 0 = off (same as omitting the option) */
+     else if (sscanf(a, "rtprio=%u", &v) == 1 && (!v || (v >= 11 && v <= 20))) { if (apply) g_rtprio = (int)v; }
+     else if (sscanf(a, "vpics=%u", &v) == 1 && (!v || (v >= 2 && v <= 32))) { if (apply) g_vpics_arg = v; }
++    else if (sscanf(a, "vgate=%u", &v) == 1 && v <= 16) { if (apply) g_vgate = v; }   /* 0 = off */
+     else if (sscanf(a, "vflow=%u", &v) == 1 && (!v || (v >= 300 && v <= 950))) { if (apply) g_vflow_arg = v; }
+     else if (sscanf(a, "procs=%u", &v) == 1 && (!v || (v >= 2 && v <= 60))) { if (apply) g_procs_s = v; }   /* s, 0 = off */
+     else if (!strcmp(a, "dbgburst=0")) { if (apply) g_burst_p = g_burst_d = 0; }
+@@ -1584,7 +1592,7 @@
+ {
+     const char *logp = argc > 2 && argv[2][0] ? argv[2] : 0; int rc;
+     /* argv[3..]: "key=value" options in any order: vlead=N (0..2000), dbglvl=N, vlate=N,
+-       rtprio=N, vflow=N, vpics=N, procs=N, dbgburst=P/D. Retired (k_retired) and unknown options are logged below. */
++       rtprio=N, vflow=N, vpics=N, vgate=N, procs=N, dbgburst=P/D. Retired (k_retired) and unknown options are logged below. */
+     { int i; const char *why; for (i = 3; i < argc; i++) (void)opt_take(argv[i], 1, &why); }
+     clock_gettime(CLOCK_MONOTONIC, &g_t0);
+     g_log = logp ? fopen(logp, "a") : 0;
+--- a/cpl/src/dsp/cicaalive/live.inc
++++ b/cpl/src/dsp/cicaalive/live.inc
+@@ -175,6 +175,14 @@
+             if (now - g_vf.hold_f > g_pace.vh_f_max) g_pace.vh_f_max = (uint32_t)(now - g_vf.hold_f);
+             return 1;
+         }
++        /* vgate: at most g_vgate pictures sent and not yet decoded. Only while the DSP's decoded count is readable
++           (display completion is ~300 ms late and would starve the DSP), and paused after VF_SLOW_US without
++           progress like vpics; vpics, when set, is the stricter rule above. */
++        if (g_vgate && !g_vpics_arg && !g_vf.off && g_vf.dok && g_vf.pops && np > g_vgate && now - g_vf.last_pop <= VF_SLOW_US) {
++            if (!g_vf.hold_f) { g_vf.hold_f = now; g_pace.vh_f++; g_vg.waits++; }
++            if (now - g_vf.hold_f > g_pace.vh_f_max) g_pace.vh_f_max = (uint32_t)(now - g_vf.hold_f);
++            return 1;
++        }
+     }
+     if (lim && !g_vf.off && live && g_vf.pops && g_vf.w != g_vf.r && fl + len + pad > lim * 1024u) {
+         if (!g_vf.hold_f) { g_vf.hold_f = now; g_pace.vh_f++; }
+@@ -185,6 +193,10 @@
+            (unsigned)((now - g_vf.last_pop) / 1000u), (unsigned)(fl / 1024u), g_vf.dok ? "readable" : "NOT readable",
+            (unsigned)g_vf.ddec, (unsigned)g_vf.disp);
+     }
++    if (g_vf.hold_f) {   /* a hold ends: its time counts in the VGATE line */
++        uint64_t w = now - g_vf.hold_f;
++        g_vg.wait_us += w; if (w > g_vg.wait_max) g_vg.wait_max = w;
++    }
+     g_vf.hold_f = 0;
+     return 0;
+ }
+@@ -460,7 +472,7 @@
+     g_clk = 0; g_clk_tu = 0; g_dsp_off = 0; cb_reset(now_us()); g_vclk_us = 0;
+     pthread_mutex_unlock(&g_clkmu);
+     lat_reset(); g_arr.prev = 0;
+-    memset(&g_vf, 0, sizeof g_vf); memset(&g_pace, 0, sizeof g_pace); memset(&g_snd, 0, sizeof g_snd);
++    memset(&g_vf, 0, sizeof g_vf); memset(&g_pace, 0, sizeof g_pace); memset(&g_snd, 0, sizeof g_snd); memset(&g_vg, 0, sizeof g_vg);
+     cu_start(r);
+     memset(&g_nt, 0, sizeof g_nt);
+     pthread_mutex_lock(&g_latmu); g_latd.frm_last = -1; pthread_mutex_unlock(&g_latmu);
+@@ -560,7 +572,7 @@
+         if (h.kind != REC_FRAME || h.len > r->size / 2) { lg("ring corrupt kind=%u len=%u; resync", (unsigned)h.kind, (unsigned)h.len); cu_skip(r, rbuf, "resync"); waiting_idr = 1; continue; }
+         if (g_vpics_arg && have_hdr && !waiting_idr && pic_sent && cu_check(r, rbuf, rp, wp, &h, now)) continue;
+         if (!have_hdr || (waiting_idr && !h.idr)) { skipped++; cu_dropped(r, h.pad); }
+-        else if (pic_sent && (g_vflow_arg || g_vpics_arg) && video_wait(h.len, now)) { g_cpu.sleeps++; usleep(2000); continue; }
++        else if (pic_sent && (g_vflow_arg || g_vpics_arg || g_vgate) && video_wait(h.len, now)) { g_cpu.sleeps++; usleep(2000); continue; }
+         else {
+             uint32_t vp0 = g_vpos;
+             uint64_t vc = vclk_update(now);   /* g_clk_us, slewed after a rebase; 0 = no clock yet */
+@@ -573,6 +585,13 @@
+             vbuf_expect(g_vpos);   /* checked against the DSP's frm_start */
+             if (video_data(rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
+             vf_sent(frames ? pts : 0, g_vpos - vp0, now, h.pad);   /* byte count includes filler; h.pad carries frame tag */
++            if (g_vf.w - g_vf.r > g_vg.infl_max) g_vg.infl_max = g_vf.w - g_vf.r;
++            if (g_vgate && ++g_vg.sends >= 300u) {
++                lg("VGATE %u pictures: %u waits, waited %u ms in all (max %u ms), in flight max %u counting the one just sent (a picture is sent while at most %u are not decoded%s)",
++                   g_vg.sends, g_vg.waits, (unsigned)(g_vg.wait_us / 1000u), (unsigned)(g_vg.wait_max / 1000u), g_vg.infl_max,
++                   g_vgate, g_vpics_arg ? "; vpics is set and rules instead" : g_vf.dok ? "" : "; decoded count not readable: gate idle");
++                memset(&g_vg, 0, sizeof g_vg);
++            }
+             arr_add(h.pts_us);
+             if (pic_sent) {   /* ring arrival -> dequeue wait, and send duration (one picture per pkt_flush) */
+                 uint64_t t1 = now_us(); uint32_t w = h.pts_us && now > h.pts_us ? (uint32_t)(now - h.pts_us) : 0, s = (uint32_t)(t1 - now);
+@@ -627,6 +646,10 @@
+     g_vofs_ms = g_vlate_arg ? -(int)g_vlate_arg : (int)(vlead / 1000u);
+     if (g_vlate_arg) lg("video late %u ms (vlate): pictures are stamped behind the DSP clock and shown on arrival", g_vlate_arg);
+     lg("video lead %u ms dsp_dbg=%u mode=pts", (unsigned)(vlead / 1000), g_dbglvl);
++    if (g_vgate)
++        lg("VGATE on: a picture goes to the DSP only while at most %u are sent and not yet decoded (RGB block +0x70); the rest waits in the ring, so the phone's ACK waits too%s",
++           g_vgate, g_vpics_arg ? " (vpics is set: it rules instead)" : "");
++    else lg("VGATE off (vgate=0)");
+     if (dbg_burst_on()) lg("DSP debug level 80 for %u s in every %u s while the clock block drives the clock (dbgburst), else %u", g_burst_d, g_burst_p, g_dbglvl);
+     lg("VONLY no audio track: the DSP gets the picture only (its clock starts on video alone; no silent track, no fallback); the audio ring is not opened, CarPlay's sound is the DRA300's");
+     r = ring_open(); if (!r) { lg("ring open failed errno=%d", errno); return 1; }

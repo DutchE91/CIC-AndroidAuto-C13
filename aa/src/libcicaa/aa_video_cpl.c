@@ -24,6 +24,9 @@
 #include <pthread.h>
 #include <dlfcn.h>
 #include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
 #include "aa_video.h"
 #include "aap_paths.h"
 
@@ -45,16 +48,89 @@ static struct {
     volatile int want_idr, configured, need_idr;
     unsigned long frames, dropped_wait_idr, refused;
     unsigned long long last_idr_ms; unsigned long idr_granted, restarts;
+    volatile unsigned long long want_ms, backlog_ms; unsigned long backlog_ignored;   /* full2r */
+    volatile unsigned *ring; unsigned long long ring_try_ms; unsigned long ring_bad;
 } c;
-#define IDR_GAP_MS 3000ULL   /* AA has no cheap key-frame request: a focus toggle restarts the stream */
+#define IDR_GAP_MS 30000ULL  /* AA has no cheap key-frame request: a focus toggle restarts the stream */
+#define IDR_SETTLE_MS 50ULL  /* a request must stand this long: a backlog line may still cancel it */
+#define BACKLOG_MS 500ULL    /* key-frame requests this close to "rgb.dsp.backlog" are ignored */
+/* /cicaa_live as cicaalive / libcicplay lay it out: magic, data size, write pos, read pos,
+ * reader attached; then the data area. Mapped read-only: we only look at the positions. */
+#define RING_MAGIC 0x4c495631u   /* "1VIL" */
+#define RING_SIZE  0x200000u
+#define RING_MAP   0x250
 static unsigned long long now_ms(void)
 {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return (unsigned long long)t.tv_sec * 1000ULL + (unsigned long long)(t.tv_nsec / 1000000);
 }
 
-static void sink(const char *line) { if (c.log) c.log("cpl: %s", line); }
-static void key_frame_wanted(void *u) { (void)u; c.want_idr = 1; }
+/* full2r: the DSP side reports "rgb.dsp.backlog" while it catches up. A key-frame
+ * request in that window is a symptom of the backlog, not a lost picture: a focus
+ * toggle would only restart the stream and make it worse. */
+static void sink(const char *line)
+{
+    if (strstr(line, "rgb.dsp.backlog")) {
+        unsigned long long n = now_ms();
+        c.backlog_ms = n;
+        if (c.want_idr && n - c.want_ms < BACKLOG_MS) { c.want_idr = 0; c.backlog_ignored++; }
+    }
+    if (c.log) c.log("cpl: %s", line);
+}
+static void key_frame_wanted(void *u)
+{
+    unsigned long long n = now_ms(); (void)u;
+    if (c.backlog_ms && n - c.backlog_ms < BACKLOG_MS) { c.backlog_ignored++; return; }
+    c.want_ms = n; c.want_idr = 1;
+}
+
+/* full2r: read-only view of the /cicaa_live ring, for the video ACK (av_ring_consumed) */
+static void ring_open(void)
+{
+    unsigned long long n = now_ms();
+    int fd; volatile unsigned *m;
+    if (c.ring || (c.ring_try_ms && n - c.ring_try_ms < 1000)) return;
+    c.ring_try_ms = n;
+    fd = shm_open("/cicaa_live", O_RDONLY, 0);
+    if (fd < 0) return;
+    m = (volatile unsigned *)mmap(0, RING_MAP, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == (volatile unsigned *)MAP_FAILED) return;
+    if (m[0] != RING_MAGIC || m[1] != RING_SIZE) {
+        munmap((void *)m, RING_MAP);
+        if (++c.ring_bad == 1) c.log("CPL video: /cicaa_live has another layout: video ACK without backpressure");
+    } else {
+        c.ring = m;
+        c.log("CPL video: /cicaa_live mapped read-only: video ACK once the reader took the frame");
+    }
+}
+static void ring_close(void)
+{
+    if (c.ring) munmap((void *)c.ring, RING_MAP);
+    c.ring = 0; c.ring_try_ms = 0;
+}
+static unsigned ring_dist(unsigned a, unsigned b) { if (b >= a) return b - a; return b + RING_SIZE - a; }
+/* 1 once the reader passed ring position pos (or nothing to wait for) */
+int av_ring_consumed(unsigned pos)
+{
+    volatile unsigned *r = c.ring;
+    unsigned w, rd;
+    if (!r || !r[4]) return 1;
+    w = r[2]; rd = r[3];
+    if (w >= RING_SIZE || rd >= RING_SIZE || pos >= RING_SIZE) return 1;
+    return ring_dist(rd, w) <= ring_dist(pos, w);
+}
+/* bytes written to the ring and not read yet */
+int av_ring_unread(unsigned *bytes)
+{
+    volatile unsigned *r = c.ring;
+    unsigned w, rd;
+    if (!r) return 0;
+    w = r[2]; rd = r[3];
+    if (w >= RING_SIZE || rd >= RING_SIZE) return 0;
+    *bytes = ring_dist(rd, w);
+    return 1;
+}
 
 static int frame_is_idr(const unsigned char *d, size_t len)
 {
@@ -99,13 +175,22 @@ static void *worker(void *u)
             c.need_idr = 1;
         } else if (p.kind == AV_FRAME) {
             c.frames++;
-            if (c.need_idr && !frame_is_idr(p.data, p.size)) { c.dropped_wait_idr++; c.want_idr = 1; }
-            else {
+            if (c.need_idr && !frame_is_idr(p.data, p.size)) {
+                c.dropped_wait_idr++; c.want_ms = now_ms(); c.want_idr = 1;
+                av_ack_done(p.ack, 0, 0);
+            } else {
                 c.need_idr = 0;
-                if (c.frame(c.h, p.data, (unsigned)p.size) < 0 && (++c.refused % 100) == 1)
-                    c.log("CPL video: frame refused (%lu so far)", c.refused);
+                ring_open();
+                if (c.frame(c.h, p.data, (unsigned)p.size) < 0) {
+                    if ((++c.refused % 100) == 1) c.log("CPL video: frame refused (%lu so far)", c.refused);
+                } else if (c.ring && c.ring[4] && c.ring[2] < RING_SIZE) {
+                    av_ack_done(p.ack, 1, c.ring[2]);   /* ACK once the reader passed the frame's end */
+                    goto next;
+                }
+                av_ack_done(p.ack, 0, 0);
             }
-        }
+        } else if (p.ack) av_ack_done(p.ack, 0, 0);
+next:
         av_packet_free(&p);
     }
     return 0;
@@ -131,6 +216,8 @@ int av_native_start(aa_log_fn log, unsigned w, unsigned h)
     c.want_idr = 0; c.configured = 0; c.need_idr = 1;
     c.frames = c.dropped_wait_idr = c.refused = 0;
     c.last_idr_ms = 0; c.idr_granted = c.restarts = 0;
+    c.want_ms = c.backlog_ms = 0; c.backlog_ignored = 0; c.ring_bad = 0;
+    ring_close();
     c.set_kf(key_frame_wanted, 0);
     c.h = c.open();
     if (!c.h) { log("CPL video: video_open failed"); c.set_kf(0, 0); c.stream_on(0); return -1; }
@@ -157,10 +244,11 @@ void av_native_release(void)
     if (c.live || !c.h) return;
     c.configured = 0;
     c.set_kf(0, 0);
+    ring_close();
     c.close(c.h); c.h = 0;
     c.stream_on(0);
-    c.log("CPL video: stopped (%lu frames, %lu skipped before IDR, %lu refused, %lu phone restarts, %lu key-frame toggles)",
-          c.frames, c.dropped_wait_idr, c.refused, c.restarts, c.idr_granted);
+    c.log("CPL video: stopped (%lu frames, %lu skipped before IDR, %lu refused, %lu phone restarts, %lu key-frame toggles, %lu backlog key-frame requests ignored)",
+          c.frames, c.dropped_wait_idr, c.refused, c.restarts, c.idr_granted, c.backlog_ignored);
     if (c.log_sink && *c.log_sink == sink) *c.log_sink = 0;
 }
 
@@ -170,6 +258,7 @@ int av_native_want_idr(void)
     unsigned long long n;
     if (!c.want_idr) return 0;
     n = now_ms();
+    if (n - c.want_ms < IDR_SETTLE_MS) return 0;
     if (c.last_idr_ms && n - c.last_idr_ms < IDR_GAP_MS) return 0;   /* stays pending */
     c.want_idr = 0; c.last_idr_ms = n; c.idr_granted++;
     return 1;

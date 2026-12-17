@@ -4,7 +4,7 @@
  * the plugin's buttons (zoom.on / wide.on, later aaaudio.on). */
 #ifndef AAP_PATHS_H
 #define AAP_PATHS_H
-#define AAP_VERSION   "1.1.2C13"
+#define AAP_VERSION   "1.1.2-cpl4"
 /* CarPlay-style test build (C13): picture through libcicplay's RGB route on Carmine L1
  * (CarPlay's DSP image, cicaalive and libcicplay from /mnt/hbdebug/cpl, installed by
  * cic_cpl) instead of the IBA/DVD video route + VP1 capture. 0 = original behaviour. */

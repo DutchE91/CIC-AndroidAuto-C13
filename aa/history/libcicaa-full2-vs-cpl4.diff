@@ -1,0 +1,441 @@
+diff -u AA_SRC_CPL5FULL/src/libcicaa/aa_core.c AA_SRC_FULL2R/src/libcicaa/aa_core.c
+--- AA_SRC_CPL5FULL/src/libcicaa/aa_core.c	2026-12-15 23:21:40.111228500 +0100
++++ AA_SRC_FULL2R/src/libcicaa/aa_core.c	2026-12-16 19:16:21.180784200 +0100
+@@ -51,7 +51,8 @@
+     unsigned char tin[65536]; size_t tin_r, tin_w;
+     unsigned char tout[65536]; size_t tout_n;
+     /* video */
+-    int vfd; unsigned long vbytes, vframes; int vsession;
++    int vfd; unsigned long vbytes, vframes; unsigned long vsession;
++    unsigned vacks; unsigned long vacks_logged, vforced;   /* full2r: ACKs sent, at the last stats line, forced */
+     int cfd; unsigned long cbytes;   /* v26 CAP1 framed capture */
+ } aa_t;
+ 
+@@ -289,10 +290,7 @@
+         ++k;
+     }
+     if (k >= 3 && v[2] >= 60 && v[2] <= 400) *dpi = v[2];
+-#if AAP_CPL_STYLE
+-    g_video_topleft = 1;     /* the 1280x720 layout's margins are fixed (aap_paths.h); only the dpi is taken */
+-    return 0;
+-#endif
++    /* full2r: video.txt margins count again in the 1280x720 layout (cpl4 took only the dpi) */
+     if (k >= 2 && v[0] <= 600 && v[1] <= 320) { *mw = v[0]; *mh = v[1]; return 1; }
+     return 0;
+ }
+@@ -385,6 +383,32 @@
+     a->lg("AA tx sensor event (driving=parked)");
+ }
+ 
++/* full2r: send the AA video ACKs that are due. A frame is ACKed once cicaalive has read
++ * it from /cicaa_live (av_ack_take), so the phone (max_unacked 2) paces itself on the
++ * reader instead of filling the ring. flush (stream start/stop): ACK everything pending. */
++static int video_ack_pump(aa_t *a, int flush)
++{
++    pb_t ack; unsigned long st[9]; unsigned forced;
++    int n = 0;
++    while (n < 64 && av_ack_take(flush, &forced)) {
++        memset(&ack, 0, sizeof ack);
++        pb_u(&ack, 1, a->vsession); pb_u(&ack, 2, 1);
++        if (send_msg(a, CH_VIDEO, 0, AV_ACK, ack.b, ack.n)) return -1;
++        ++n; ++a->vacks;
++        if (forced && (++a->vforced <= 5 || a->vforced % 100 == 0))
++            a->lg("V62 video ACK forced after %lu ms: frame not read by the DSP side in time (%lu forced so far)",
++                  (unsigned long)forced, a->vforced);
++        if (a->vacks % 300 == 0) {
++            unsigned long d;
++            av_ack_get_stats(st);
++            d = a->vacks - a->vacks_logged; a->vacks_logged = a->vacks;
++            a->lg("V62 video ACK: acked %lu, pending %u (max %u), ring backlog %lu AUs / %lu KB, ACK delay avg %lu max %lu ms, forced %lu, flushed %lu, session %lu",
++                  a->vacks, (unsigned)st[5], (unsigned)st[6], st[3], st[4], d ? st[7] / d : 0UL, st[8], st[1], st[2], a->vsession);
++        }
++    }
++    return 0;
++}
++
+ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
+ {
+     size_t off = (id == AV_MEDIA_TS) ? 8 : 0;   /* u64 timestamp first */
+@@ -413,9 +437,7 @@
+     ++a->vframes;
+     if (a->vframes % 30 == 1)
+         a->lg("AA video frames=%lu bytes=%lu", a->vframes, a->vbytes);
+-    {   pb_t ack; memset(&ack, 0, sizeof ack);
+-        pb_u(&ack, 1, (unsigned long)a->vsession); pb_u(&ack, 2, 1);
+-        if (send_msg(a, CH_VIDEO, 0, AV_ACK, ack.b, ack.n)) return -1; }
++    if (video_ack_pump(a, 0)) return -1;   /* full2r: ACK when the reader took the frame */
+     /* v47 LIVE1: reader (cicaalive) attached late -> force a fresh IDR by
+        toggling video focus native(2) -> projected(1). */
+     if (av_native_want_idr()) {
+@@ -578,7 +600,7 @@
+         if (id == AV_SETUP_REQ) {
+             hexline(a, "AA video setup", b, n);
+             pb_u(&r, 1, 2);   /* MEDIA_STATUS READY [I] */
+-            pb_u(&r, 2, 1);   /* max_unacked */
++            pb_u(&r, 2, 2);   /* max_unacked (full2r: 2, ACKs follow the reader) */
+             pb_u(&r, 3, 0);   /* configs: index 0 */
+             send_msg(a, CH_VIDEO, 0, AV_SETUP_RESP, r.b, r.n);
+             memset(&r, 0, sizeof r);
+@@ -589,15 +611,19 @@
+             return 0;
+         }
+         if (id == AV_START) {
++            unsigned long sid = 0; int has = 0;
+             hexline(a, "AA video start", b, n);
+-            /* field 1 = session id */
+-            if (n >= 2 && b[0] == 0x08) a->vsession = b[1] & 0x7f;
++            if (video_ack_pump(a, 1)) return 1;   /* old stream: nothing will be read any more */
++            /* field 1 = session id, a protobuf varint (all bytes, not only the first) */
++            if (audio_uint(b, n, 1, &sid, &has) || !has)
++                a->lg("V62 video start without a readable session id: keeping %lu", a->vsession);
++            else a->vsession = sid;
+             if (av_open(a->lg, AAP_STREAM_W, AAP_STREAM_H)) { snprintf(summary,sn,"V13 adapter not available"); return 1; }
+             if (*stage < 6) *stage = 6;
+-            snprintf(summary, sn, "VIDEO START session %d", a->vsession);
++            snprintf(summary, sn, "VIDEO START session %lu", a->vsession);
+             return 0;
+         }
+-        if (id == AV_STOP) { av_close(); a->lg("AA video stop + V13 adapter closed"); return 0; }
++        if (id == AV_STOP) { av_close(); a->lg("AA video stop + V13 adapter closed"); return video_ack_pump(a, 1) != 0; }
+         if (id == AV_VIDEO_FOCUS_REQ) {
+             /* v49: VideoFocusRequest {1 disp, 2 mode, 3 reason}; mode 2 = NATIVE =
+              * user pressed the AA "exit to car" button. */
+@@ -637,6 +663,7 @@
+ 
+     memset(a, 0, sizeof *a);
+     audio_reset();
++    av_ack_reset();
+     a->t = t; a->lg = lg; a->vfd = -1; a->cfd = -1;
+     mbedtls_entropy_init(&ent); mbedtls_ctr_drbg_init(&rng);
+     mbedtls_x509_crt_init(&crt); mbedtls_pk_init(&key);
+@@ -739,6 +766,7 @@
+         int r;
+         if (av_failed()) { snprintf(summary,sn,"V13 video backend failure (see log)"); break; }
+         input_drain(a);
++        if (video_ack_pump(a, 0)) { lg("AA video ACK send failed"); break; }
+         r = read_msg(a, 20);
+         if (r == 0) { ++idle; continue; }
+         if (r < 0) { lg("AA session read rc=%d", r); break; }
+diff -u AA_SRC_CPL5FULL/src/libcicaa/aa_video.c AA_SRC_FULL2R/src/libcicaa/aa_video.c
+--- AA_SRC_CPL5FULL/src/libcicaa/aa_video.c	2026-12-15 23:21:00.571776800 +0100
++++ AA_SRC_FULL2R/src/libcicaa/aa_video.c	2026-12-16 19:16:21.099134600 +0100
+@@ -2,6 +2,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <pthread.h>
++#include <time.h>
+ #ifndef CICAA_HOST_TEST
+ int access(const char *,int); /* unistd.h clashes with static lock */
+ #define F_OK 0
+@@ -22,6 +23,86 @@
+ static size_t nsps,npps;
+ static aa_log_fn logger;
+ void av_packet_free(av_packet *p) { free(p->data); memset(p,0,sizeof *p); }
++/* full2r: video ACK backpressure. One slot per accepted AA video message, in order.
++ * state 1 = queued for the reader, 2 = written to /cicaa_live at ringpos (ACK once the
++ * reader passed it), 3 = done (dropped, refused, config only: ACK at once). aa_core takes
++ * the head slot only when it may be ACKed; the phone keeps at most max_unacked in flight. */
++#define ACK_SLOTS 64
++#define ACK_FORCE_MS 500
++typedef struct { unsigned seq, state, ringpos; unsigned long t_ms; } ack_slot;
++static pthread_mutex_t ack_lock=PTHREAD_MUTEX_INITIALIZER;
++static ack_slot ack_tab[ACK_SLOTS];
++static unsigned ack_head,ack_count,ack_seq,ack_overflow;
++static unsigned ack_stats[9];   /* see av_ack_get_stats */
++static unsigned ack_now_ms(void) {
++ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
++ return (unsigned)t.tv_sec*1000u+(unsigned)(t.tv_nsec/1000000);
++}
++void av_ack_reset(void) {
++ pthread_mutex_lock(&ack_lock);
++ memset(ack_tab,0,sizeof ack_tab);ack_head=ack_count=0;ack_seq=0;ack_overflow=0;
++ memset(ack_stats,0,sizeof ack_stats);
++ pthread_mutex_unlock(&ack_lock);
++}
++static unsigned ack_add(unsigned state) {
++ unsigned seq;
++ pthread_mutex_lock(&ack_lock);
++ if(!++ack_seq)ack_seq=1;
++ seq=ack_seq;
++ if(ack_count<ACK_SLOTS) {
++  ack_slot *e=&ack_tab[(ack_head+ack_count)&(ACK_SLOTS-1)];
++  ack_count++;
++  e->seq=seq;e->state=state;e->ringpos=0;e->t_ms=ack_now_ms();
++  if(ack_count>ack_stats[6])ack_stats[6]=ack_count;
++ } else {ack_overflow++;seq=0;}   /* table full: ACKed at once by av_ack_take */
++ pthread_mutex_unlock(&ack_lock);return seq;
++}
++void av_ack_done(unsigned seq,int ok,unsigned ringpos) {
++ unsigned i;
++ if(!seq)return;
++ pthread_mutex_lock(&ack_lock);
++ for(i=0;i<ack_count;i++) {
++  ack_slot *e=&ack_tab[(ack_head+i)&(ACK_SLOTS-1)];
++  if(e->seq==seq && e->state==1) {e->state=ok?2:3;e->ringpos=ringpos;break;}
++ }
++ pthread_mutex_unlock(&ack_lock);
++}
++static void ack_flush(void) {   /* stream stopped: nothing left will be read */
++ unsigned i;
++ pthread_mutex_lock(&ack_lock);
++ for(i=0;i<ack_count;i++) {ack_slot *e=&ack_tab[(ack_head+i)&(ACK_SLOTS-1)];if(e->state==1)e->state=3;}
++ pthread_mutex_unlock(&ack_lock);
++}
++/* 1 = send one AA video ACK now. flush: ACK the head even if not read yet. */
++int av_ack_take(int flush,unsigned *forced_ms) {
++ int rc=0;
++ *forced_ms=0;
++ pthread_mutex_lock(&ack_lock);
++ if(ack_overflow) {ack_overflow--;rc=1;ack_stats[0]++;}
++ else if(ack_count) {
++  unsigned h=ack_head,age=ack_now_ms()-ack_tab[h].t_ms;
++  if(ack_tab[h].state==3 || (ack_tab[h].state==2 && av_ring_consumed(ack_tab[h].ringpos)))rc=1;
++  else if(flush) {rc=1;ack_stats[2]++;}
++  else if(age>ACK_FORCE_MS) {rc=1;ack_stats[1]++;*forced_ms=age;}
++  else goto out;
++  ack_stats[0]++;ack_stats[7]+=age;if(age>ack_stats[8])ack_stats[8]=age;
++  memset(&ack_tab[h],0,sizeof ack_tab[h]);ack_head=(ack_head+1)&(ACK_SLOTS-1);ack_count--;
++ }
++out:
++ pthread_mutex_unlock(&ack_lock);return rc;
++}
++/* out: acked, forced, flushed, AUs in the ring not yet read, ring backlog KB, pending,
++ * max pending, ACK delay sum and max (both since the last call) */
++void av_ack_get_stats(unsigned long out[9]) {
++ unsigned i,bytes=0;
++ pthread_mutex_lock(&ack_lock);
++ memcpy(out,ack_stats,sizeof ack_stats);
++ out[3]=0;out[5]=ack_count;
++ for(i=0;i<ack_count;i++)if(ack_tab[(ack_head+i)&(ACK_SLOTS-1)].state==2)out[3]++;
++ ack_stats[7]=0;ack_stats[8]=0;ack_stats[6]=ack_count;
++ pthread_mutex_unlock(&ack_lock);
++ if(av_ring_unread(&bytes))out[4]=bytes>>10;
++}
+ void av_fail(const char *why) {
+  pthread_mutex_lock(&lock); error=1; pthread_cond_broadcast(&ready); pthread_mutex_unlock(&lock);
+  if(logger) logger("V13 ADAPTER_ERROR %s",why);
+@@ -104,13 +185,15 @@
+  if(drop_mode) {
+   memcpy(sps,tsps,sn);nsps=sn;memcpy(pps,tpps,pn);npps=pn;
+   if(frame.data)need_idr=0;
++  ack_add(3);
+   rc=0;goto done; /* frees config/frame */
+  }
+  if(count+(config.data?1:0)+(frame.data?1:0)>AV_SLOTS)goto done;
+  memcpy(sps,tsps,sn);nsps=sn;memcpy(pps,tpps,pn);npps=pn;
+  if(changed)need_idr=1;
+  if(config.data) {queue[(head+count++)%AV_SLOTS]=config;config.data=0;}
+- if(frame.data) {queue[(head+count++)%AV_SLOTS]=frame;frame.data=0;need_idr=0;}
++ if(frame.data) {frame.ack=ack_add(1);queue[(head+count++)%AV_SLOTS]=frame;frame.data=0;need_idr=0;}
++ else ack_add(3);   /* parameter sets only: nothing for the reader to take */
+  pthread_cond_broadcast(&ready);rc=0;
+ done:
+  av_packet_free(&config);av_packet_free(&frame);
+@@ -134,4 +217,5 @@
+  pthread_mutex_lock(&lock);
+  while(count) {av_packet_free(&queue[head]);head=(head+1)%AV_SLOTS;count--;}
+  nsps=npps=0;pthread_mutex_unlock(&lock);
++ ack_flush();
+ }
+diff -u AA_SRC_CPL5FULL/src/libcicaa/aa_video.h AA_SRC_FULL2R/src/libcicaa/aa_video.h
+--- AA_SRC_CPL5FULL/src/libcicaa/aa_video.h	2026-12-15 23:21:00.566108300 +0100
++++ AA_SRC_FULL2R/src/libcicaa/aa_video.h	2026-12-16 19:07:14.747176300 +0100
+@@ -4,7 +4,7 @@
+ #include <stdint.h>
+ #include "aa_core.h"
+ enum { AV_CONFIG=1, AV_FRAME=2 };
+-typedef struct { unsigned char *data; size_t size; uint64_t pts; int kind; } av_packet;
++typedef struct { unsigned char *data; size_t size; uint64_t pts; int kind; unsigned ack; } av_packet;
+ int av_open(aa_log_fn log,unsigned width,unsigned height);
+ int av_push(int id,const unsigned char *data,size_t size);
+ int av_take(av_packet *packet,int wait);
+@@ -16,4 +16,12 @@
+ int av_native_stop(void);
+ void av_native_release(void);
+ int av_native_want_idr(void);
++/* full2r: video ACK backpressure. Each accepted AA video message gets an ACK slot;
++ * aa_core sends the AA ACK only once cicaalive has read the frame from /cicaa_live. */
++void av_ack_reset(void);
++void av_ack_done(unsigned seq, int ok, unsigned ringpos);
++int av_ack_take(int flush, unsigned *forced_ms);
++void av_ack_get_stats(unsigned long out[9]);   /* acked forced flushed read(AUs) backlogKB pending max_pending delay_sum delay_max */
++int av_ring_consumed(unsigned pos);
++int av_ring_unread(unsigned *bytes);
+ #endif
+diff -u AA_SRC_CPL5FULL/src/libcicaa/aa_video_cpl.c AA_SRC_FULL2R/src/libcicaa/aa_video_cpl.c
+--- AA_SRC_CPL5FULL/src/libcicaa/aa_video_cpl.c	2026-12-15 23:21:00.571776800 +0100
++++ AA_SRC_FULL2R/src/libcicaa/aa_video_cpl.c	2026-12-16 19:14:55.019142500 +0100
+@@ -24,6 +24,9 @@
+ #include <pthread.h>
+ #include <dlfcn.h>
+ #include <time.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/mman.h>
+ #include "aa_video.h"
+ #include "aap_paths.h"
+ 
+@@ -45,16 +48,89 @@
+     volatile int want_idr, configured, need_idr;
+     unsigned long frames, dropped_wait_idr, refused;
+     unsigned long long last_idr_ms; unsigned long idr_granted, restarts;
++    volatile unsigned long long want_ms, backlog_ms; unsigned long backlog_ignored;   /* full2r */
++    volatile unsigned *ring; unsigned long long ring_try_ms; unsigned long ring_bad;
+ } c;
+-#define IDR_GAP_MS 3000ULL   /* AA has no cheap key-frame request: a focus toggle restarts the stream */
++#define IDR_GAP_MS 30000ULL  /* AA has no cheap key-frame request: a focus toggle restarts the stream */
++#define IDR_SETTLE_MS 50ULL  /* a request must stand this long: a backlog line may still cancel it */
++#define BACKLOG_MS 500ULL    /* key-frame requests this close to "rgb.dsp.backlog" are ignored */
++/* /cicaa_live as cicaalive / libcicplay lay it out: magic, data size, write pos, read pos,
++ * reader attached; then the data area. Mapped read-only: we only look at the positions. */
++#define RING_MAGIC 0x4c495631u   /* "1VIL" */
++#define RING_SIZE  0x200000u
++#define RING_MAP   0x250
+ static unsigned long long now_ms(void)
+ {
+     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+     return (unsigned long long)t.tv_sec * 1000ULL + (unsigned long long)(t.tv_nsec / 1000000);
+ }
+ 
+-static void sink(const char *line) { if (c.log) c.log("cpl: %s", line); }
+-static void key_frame_wanted(void *u) { (void)u; c.want_idr = 1; }
++/* full2r: the DSP side reports "rgb.dsp.backlog" while it catches up. A key-frame
++ * request in that window is a symptom of the backlog, not a lost picture: a focus
++ * toggle would only restart the stream and make it worse. */
++static void sink(const char *line)
++{
++    if (strstr(line, "rgb.dsp.backlog")) {
++        unsigned long long n = now_ms();
++        c.backlog_ms = n;
++        if (c.want_idr && n - c.want_ms < BACKLOG_MS) { c.want_idr = 0; c.backlog_ignored++; }
++    }
++    if (c.log) c.log("cpl: %s", line);
++}
++static void key_frame_wanted(void *u)
++{
++    unsigned long long n = now_ms(); (void)u;
++    if (c.backlog_ms && n - c.backlog_ms < BACKLOG_MS) { c.backlog_ignored++; return; }
++    c.want_ms = n; c.want_idr = 1;
++}
++
++/* full2r: read-only view of the /cicaa_live ring, for the video ACK (av_ring_consumed) */
++static void ring_open(void)
++{
++    unsigned long long n = now_ms();
++    int fd; volatile unsigned *m;
++    if (c.ring || (c.ring_try_ms && n - c.ring_try_ms < 1000)) return;
++    c.ring_try_ms = n;
++    fd = shm_open("/cicaa_live", O_RDONLY, 0);
++    if (fd < 0) return;
++    m = (volatile unsigned *)mmap(0, RING_MAP, PROT_READ, MAP_SHARED, fd, 0);
++    close(fd);
++    if (m == (volatile unsigned *)MAP_FAILED) return;
++    if (m[0] != RING_MAGIC || m[1] != RING_SIZE) {
++        munmap((void *)m, RING_MAP);
++        if (++c.ring_bad == 1) c.log("CPL video: /cicaa_live has another layout: video ACK without backpressure");
++    } else {
++        c.ring = m;
++        c.log("CPL video: /cicaa_live mapped read-only: video ACK once the reader took the frame");
++    }
++}
++static void ring_close(void)
++{
++    if (c.ring) munmap((void *)c.ring, RING_MAP);
++    c.ring = 0; c.ring_try_ms = 0;
++}
++static unsigned ring_dist(unsigned a, unsigned b) { if (b >= a) return b - a; return b + RING_SIZE - a; }
++/* 1 once the reader passed ring position pos (or nothing to wait for) */
++int av_ring_consumed(unsigned pos)
++{
++    volatile unsigned *r = c.ring;
++    unsigned w, rd;
++    if (!r || !r[4]) return 1;
++    w = r[2]; rd = r[3];
++    if (w >= RING_SIZE || rd >= RING_SIZE || pos >= RING_SIZE) return 1;
++    return ring_dist(rd, w) <= ring_dist(pos, w);
++}
++/* bytes written to the ring and not read yet */
++int av_ring_unread(unsigned *bytes)
++{
++    volatile unsigned *r = c.ring;
++    unsigned w, rd;
++    if (!r) return 0;
++    w = r[2]; rd = r[3];
++    if (w >= RING_SIZE || rd >= RING_SIZE) return 0;
++    *bytes = ring_dist(rd, w);
++    return 1;
++}
+ 
+ static int frame_is_idr(const unsigned char *d, size_t len)
+ {
+@@ -99,13 +175,22 @@
+             c.need_idr = 1;
+         } else if (p.kind == AV_FRAME) {
+             c.frames++;
+-            if (c.need_idr && !frame_is_idr(p.data, p.size)) { c.dropped_wait_idr++; c.want_idr = 1; }
+-            else {
++            if (c.need_idr && !frame_is_idr(p.data, p.size)) {
++                c.dropped_wait_idr++; c.want_ms = now_ms(); c.want_idr = 1;
++                av_ack_done(p.ack, 0, 0);
++            } else {
+                 c.need_idr = 0;
+-                if (c.frame(c.h, p.data, (unsigned)p.size) < 0 && (++c.refused % 100) == 1)
+-                    c.log("CPL video: frame refused (%lu so far)", c.refused);
++                ring_open();
++                if (c.frame(c.h, p.data, (unsigned)p.size) < 0) {
++                    if ((++c.refused % 100) == 1) c.log("CPL video: frame refused (%lu so far)", c.refused);
++                } else if (c.ring && c.ring[4] && c.ring[2] < RING_SIZE) {
++                    av_ack_done(p.ack, 1, c.ring[2]);   /* ACK once the reader passed the frame's end */
++                    goto next;
++                }
++                av_ack_done(p.ack, 0, 0);
+             }
+-        }
++        } else if (p.ack) av_ack_done(p.ack, 0, 0);
++next:
+         av_packet_free(&p);
+     }
+     return 0;
+@@ -131,6 +216,8 @@
+     c.want_idr = 0; c.configured = 0; c.need_idr = 1;
+     c.frames = c.dropped_wait_idr = c.refused = 0;
+     c.last_idr_ms = 0; c.idr_granted = c.restarts = 0;
++    c.want_ms = c.backlog_ms = 0; c.backlog_ignored = 0; c.ring_bad = 0;
++    ring_close();
+     c.set_kf(key_frame_wanted, 0);
+     c.h = c.open();
+     if (!c.h) { log("CPL video: video_open failed"); c.set_kf(0, 0); c.stream_on(0); return -1; }
+@@ -157,10 +244,11 @@
+     if (c.live || !c.h) return;
+     c.configured = 0;
+     c.set_kf(0, 0);
++    ring_close();
+     c.close(c.h); c.h = 0;
+     c.stream_on(0);
+-    c.log("CPL video: stopped (%lu frames, %lu skipped before IDR, %lu refused, %lu phone restarts, %lu key-frame toggles)",
+-          c.frames, c.dropped_wait_idr, c.refused, c.restarts, c.idr_granted);
++    c.log("CPL video: stopped (%lu frames, %lu skipped before IDR, %lu refused, %lu phone restarts, %lu key-frame toggles, %lu backlog key-frame requests ignored)",
++          c.frames, c.dropped_wait_idr, c.refused, c.restarts, c.idr_granted, c.backlog_ignored);
+     if (c.log_sink && *c.log_sink == sink) *c.log_sink = 0;
+ }
+ 
+@@ -170,6 +258,7 @@
+     unsigned long long n;
+     if (!c.want_idr) return 0;
+     n = now_ms();
++    if (n - c.want_ms < IDR_SETTLE_MS) return 0;
+     if (c.last_idr_ms && n - c.last_idr_ms < IDR_GAP_MS) return 0;   /* stays pending */
+     c.want_idr = 0; c.last_idr_ms = n; c.idr_granted++;
+     return 1;
+diff -u AA_SRC_CPL5FULL/src/libcicaa/cicaa.c AA_SRC_FULL2R/src/libcicaa/cicaa.c
+--- AA_SRC_CPL5FULL/src/libcicaa/cicaa.c	2026-12-15 23:21:00.570785500 +0100
++++ AA_SRC_FULL2R/src/libcicaa/cicaa.c	2026-12-16 19:17:21.416749400 +0100
+@@ -103,7 +103,7 @@
+     g_t0 = now_s();
+     g_logon = access(AAP_LOGS_ON, F_OK) == 0;
+     if (g_logon) mkdir(AAP_LOGDIR, 0755);
+-    lg("=== libcicaa " AAP_VERSION " ===");
++    lg("=== libcicaa " AAP_VERSION "+full2r (1280x720, varint session, ACK backpressure, no backlog key frames) ===");
+     crt = slurp(AAP_DIR "/hu.crt", &cn);
+     key = slurp(AAP_DIR "/hu.key", &kn);
+     if (!crt || !key) {
