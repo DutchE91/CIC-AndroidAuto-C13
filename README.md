@@ -182,17 +182,24 @@ cd aa && python tools/build.py --out out
 | `05-p3a.patch` | P3a: more CAVLC/CABAC functions in the fast on-chip memory |
 | `06-prof.patch` | timing log in `cicaalive.log` (parse/recon/dbk/row) |
 | `07-other-dsp-images.patch` | shims for the other DSP images (from the public release `bf880fd`) |
+| `08-p3b.patch` | P3b: faster CAVLC parsing (register bit reader, packed 2-load VLC lookup, fewer clears for skipped MBs); drops the stale `_cav_vlc` line from `blob_c64avc.cmd` |
 
 ```bash
 cd bmw-cic-mmi/com/c64avc
-for p in 04 05 06 07; do git apply ../../../CIC-AndroidAuto-C13/dsp/full7/$p-*.patch; done
+for p in 04 05 06 07 08; do git apply ../../../CIC-AndroidAuto-C13/dsp/full7/$p-*.patch; done
 TI_CGT=/path/to/c6000_7.4.24 IMAGE=2356132 python ../../../CIC-AndroidAuto-C13/dsp/full7/dsp_build.py . ../build \
        -DC64AVC_CAVLC_HOT --ldef C64AVC_CAVLC_HOT
+python ../../../CIC-AndroidAuto-C13/dsp/full7/package.py ../build/dsp-c64avc h264blob.bin
 ```
 
-This gives the FULL4L decoder, which is on the stick in `AAVIDEO/alt_full4l/` (C13: `eb146638…`). **The P3b step
-that the FULL7 decoders in `AAVIDEO/` were built with (C13: `facdf8f5…`) is not in this repository yet:** its
-source is on the same other computer and will be added.
+Patches 04-07 alone give the FULL4L decoder (`AAVIDEO/alt_full4l/`, C13 `eb146638…`). With 08 you get the FULL7
+decoder. `08-p3b.original-format-patch.txt` is the P3b patch as it was written, against v5 + prof; `08-p3b.patch`
+is the same change rebased on 04-07.
+
+The C13 rebuild is not byte-identical to the FULL7 blob `facdf8f5…`. It differs only in the size of the profiled
+function `dec_decode_slice_data_cavlc` (0x60 bytes larger here: hot section 0x9940 instead of 0x98e0; `.c64avc_l2const`
+0xa14 as in FULL7). `c64avc_parse_mb_cavlc`, `cav_residual` and `cav_block` match the FULL7 blob 99.7–100 %, at an
+offset of 0x60. The decoder that ships in the release is the car-tested FULL7 blob.
 
 **3. Video engine (`AAVIDEO/`)**: `libcicplay.so` and `auxsrc` are unchanged from CPL-CIC_Plugin
 (wdijahah/bmw-cic-mmi@91ef794). `cicaalive` is `cpl/src/dsp/cicaalive/` with the two diffs in
