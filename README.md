@@ -6,6 +6,9 @@ Wired **Android Auto** for a BMW **CIC HIGH** with CIC software **C13**
 Current version: **`AA 1.1.2C13 FULL7`**, tested in the car (a 35-minute drive at night,
 about 28 fps). Download it from [Releases](../../releases) (`v1.1.2C13-FULL7`).
 
+New on this branch: the source of **FULL11g**, in [`aa/contrib/cic-full11`](aa/contrib/cic-full11/README.md). FULL11g has **not been tested in a car yet**.
+FULL11f, the version before it, works in the author's car. There is no download of either here; the release is still FULL7.
+
 [Nederlands](#nederlands) · [English](#english)
 
 ---
